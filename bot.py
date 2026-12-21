@@ -4,6 +4,27 @@
 
 import os, sys, subprocess, importlib.metadata
 
+# ── تحميل الإعدادات من ملف .env المجاور للبوت ──
+def _load_env():
+    import os as _os
+    _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+    if not _os.path.exists(_p):
+        return
+    try:
+        with open(_p, encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if not _line or _line.startswith("#") or "=" not in _line:
+                    continue
+                _k, _v = _line.split("=", 1)
+                _k = _k.strip(); _v = _v.strip().strip('"').strip("'")
+                if _k and _k not in _os.environ:
+                    _os.environ[_k] = _v
+    except Exception:
+        pass
+
+_load_env()
+
 def install_requirements():
     try:
         importlib.metadata.version("pyrofork")
@@ -20,10 +41,10 @@ print("="*50)
 install_requirements()
 print("⏳ تشغيل...\n")
 
-import asyncio, sqlite3, time, random, base64, json, re, glob, zipfile, shutil
+import asyncio, sqlite3, time, random, base64, json, re, glob, zipfile, shutil, tempfile
 import inspect as _inspect
 from datetime import datetime, timedelta
-from pyrogram import Client, filters
+from pyrogram import Client, filters, raw, types
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from pyrogram.enums import ChatType
 from pyrogram.errors import FloodWait, SessionPasswordNeeded, UserAlreadyParticipant, UserDeactivated
@@ -35,25 +56,42 @@ API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+
+# ── دعم مالك ثانوي (Owner + Co-Owner) ──
+def _parse_owner_ids():
+    ids = []
+    raw = (os.environ.get("OWNER_IDS") or "").replace(";", ",")
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    for key in ("CO_OWNER_ID", "SECOND_OWNER_ID", "OWNER_ID_2"):
+        v = (os.environ.get(key) or "").strip()
+        if v.isdigit():
+            ids.append(int(v))
+    if OWNER_ID:
+        ids.insert(0, OWNER_ID)
+    out = []
+    for i in ids:
+        if i and i not in out:
+            out.append(i)
+    return out
+
+OWNER_IDS = _parse_owner_ids()
+OWNER_IDS_TXT = " | ".join(str(i) for i in OWNER_IDS)
+
+def is_owner(uid):
+    try:
+        return int(uid) in OWNER_IDS
+    except Exception:
+        return False
+
 if not API_ID or not API_HASH or not BOT_TOKEN or not OWNER_ID:
     raise RuntimeError("ناقص متغير في Railway Variables: API_ID / API_HASH / BOT_TOKEN / OWNER_ID")
 
-# 👑 المالك الأساسي + المالك الثانوي (نفس الصلاحيات بالكامل)
-# يمكن وضع أكثر من مالك بفاصلة: OWNER_ID_2=6127319282,123456789
-_EXTRA_OWNERS_RAW = os.environ.get("OWNER_ID_2", "6127319282")
-OWNER_IDS = [OWNER_ID]
-for _x in re.split(r"[,;\s]+", str(_EXTRA_OWNERS_RAW or "")):
-    _x = _x.strip()
-    if _x.isdigit() and int(_x) not in OWNER_IDS:
-        OWNER_IDS.append(int(_x))
-
-def is_owner(uid):
-    try: return int(uid) in OWNER_IDS
-    except Exception: return False
-
 RESET_DB = False
 
-BASE = os.environ.get("DATA_DIR", "/data")
+BASE = os.environ.get("DATA_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "store")
 DATA = os.path.join(BASE, "data")
 SESSIONS = os.path.join(BASE, "sessions")
 BACKUPS = os.path.join(BASE, "backups")
@@ -77,10 +115,15 @@ try:
 except Exception:
     _HAS_STYLE = False
 
+STYLE_MARK = {"primary": "🔵", "success": "🟢", "danger": "🔴"}
+
 def KbBtn(text, callback_data=None, url=None, style=None):
     if _HAS_STYLE and style:
         try: return InlineKeyboardButton(text, callback_data=callback_data, url=url, style=style)
         except TypeError: pass
+    mark = STYLE_MARK.get(style or "")
+    if mark and text and not text.startswith(("🔵", "🟢", "🔴")):
+        text = f"{mark} {text}"
     return InlineKeyboardButton(text, callback_data=callback_data, url=url)
 
 NORMAL_EMOJIS = ["👍", "👎", "❤️", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "😍", "💋", "🏆", "⚡️", "🍾", "💊", "😎", "🗿", "🆒", "💘", "🦄", "😘"]
@@ -93,8 +136,8 @@ class DB:
         self.c.execute("CREATE TABLE IF NOT EXISTS acc (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, username TEXT, first_name TEXT, user_id INTEGER UNIQUE, session_string TEXT, two_step TEXT, created_at TEXT)")
         self.c.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, expiry_date TEXT, added_by INTEGER, added_at TEXT)")
         self.c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
-        for _o in OWNER_IDS:
-            self.c.execute("INSERT OR IGNORE INTO admins VALUES (?, NULL, ?, ?)", (_o, OWNER_ID, datetime.now().isoformat()))
+        for _oid in OWNER_IDS:
+            self.c.execute("INSERT OR IGNORE INTO admins VALUES (?, NULL, ?, ?)", (_oid, OWNER_ID, datetime.now().isoformat()))
         try: self.c.execute("ALTER TABLE acc ADD COLUMN two_step TEXT")
         except: pass
         self.c.commit()
@@ -131,13 +174,12 @@ class DB:
         self.c.execute("INSERT OR REPLACE INTO admins VALUES (?, ?, ?, ?)", (uid, expiry, added_by, datetime.now().isoformat()))
         self.c.commit()
     def remove_admin(self, uid):
-        if not is_owner(uid):
-            self.c.execute("DELETE FROM admins WHERE user_id=?", (uid,)); self.c.commit()
+        if not is_owner(uid): self.c.execute("DELETE FROM admins WHERE user_id=?", (uid,)); self.c.commit()
     def all_admins(self): return [dict(r) for r in self.c.execute("SELECT * FROM admins").fetchall()]
     def check_expired(self):
         now = datetime.now().isoformat()
-        expired = self.c.execute("SELECT user_id FROM admins WHERE expiry_date IS NOT NULL AND expiry_date < ?", (now,)).fetchall()
-        expired = [e for e in expired if not is_owner(e['user_id'])]
+        _ph = ",".join("?" * len(OWNER_IDS))
+        expired = self.c.execute(f"SELECT user_id FROM admins WHERE expiry_date IS NOT NULL AND expiry_date < ? AND user_id NOT IN ({_ph})", (now, *OWNER_IDS)).fetchall()
         for e in expired: self.remove_admin(e['user_id'])
         self.c.commit()
     def set_setting(self, key, value):
@@ -223,6 +265,395 @@ def import_sessions_json(filepath):
         return True, cnt
     except Exception as e: return False, str(e)
 
+# ═══════════ استيراد جلسات من ملفات (.session / .zip) ═══════════
+PYRO_SCHEMA = """
+CREATE TABLE sessions
+(
+    dc_id     INTEGER PRIMARY KEY,
+    api_id    INTEGER,
+    test_mode INTEGER,
+    auth_key  BLOB,
+    date      INTEGER NOT NULL,
+    user_id   INTEGER,
+    is_bot    INTEGER
+);
+CREATE TABLE peers
+(
+    id             INTEGER PRIMARY KEY,
+    access_hash    INTEGER,
+    type           INTEGER NOT NULL,
+    username       TEXT,
+    phone_number   TEXT,
+    last_update_on INTEGER NOT NULL DEFAULT (CAST(STRFTIME('%s', 'now') AS INTEGER))
+);
+CREATE TABLE update_state
+(
+    id   INTEGER PRIMARY KEY,
+    pts  INTEGER,
+    qts  INTEGER,
+    date INTEGER,
+    seq  INTEGER
+);
+CREATE TABLE version
+(
+    number INTEGER PRIMARY KEY
+);
+CREATE INDEX idx_peers_id ON peers (id);
+CREATE INDEX idx_peers_username ON peers (username);
+CREATE INDEX idx_peers_phone_number ON peers (phone_number);
+CREATE TRIGGER trg_peers_last_update_on
+    AFTER UPDATE
+    ON peers
+BEGIN
+    UPDATE peers
+    SET last_update_on = CAST(STRFTIME('%s', 'now') AS INTEGER)
+    WHERE id = NEW.id;
+END;
+"""
+
+PYRO_UNAME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS usernames
+(
+    id             TEXT PRIMARY KEY,
+    peer_id        INTEGER NOT NULL,
+    last_update_on INTEGER NOT NULL DEFAULT (CAST(STRFTIME('%s', 'now') AS INTEGER))
+);
+CREATE TRIGGER IF NOT EXISTS trg_usernames_last_update_on
+    AFTER UPDATE
+    ON usernames
+BEGIN
+    UPDATE usernames
+    SET last_update_on = CAST(STRFTIME('%s', 'now') AS INTEGER)
+    WHERE id = NEW.id;
+END;
+"""
+
+# ══════════ فك أي أرشيف (zip / rar / 7z / tar / gz) + إنقاذ الـ zip المقطوع ══════════
+def _read_head(path, n=300):
+    try:
+        with open(path, "rb") as f:
+            return f.read(n)
+    except Exception:
+        return b""
+
+
+def detect_archive(path):
+    h = _read_head(path, 300)
+    if not h:
+        return "empty"
+    if h[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return "zip"
+    if h[:6] == b"Rar!\x1a\x07":
+        return "rar"
+    if h[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if h[:2] == b"\x1f\x8b":
+        return "gzip"
+    if h[:3] == b"BZh":
+        return "bzip2"
+    if h[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if h[257:262] == b"ustar":
+        return "tar"
+    if h[:8] == b"SQLite f":
+        return "sqlite"
+    return "unknown"
+
+
+def _safe_join(root, member):
+    try:
+        target = os.path.realpath(os.path.join(root, member))
+    except Exception:
+        return None
+    root = os.path.realpath(root)
+    if target != root and not target.startswith(root + os.sep):
+        return None
+    return target
+
+
+def _zip_extract(path, folder):
+    """فك zip عادي. بيرجع (عدد الملفات المتفكة, اسم الخطأ)"""
+    n = 0
+    enc = False
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                if info.flag_bits & 0x1:
+                    enc = True
+                    continue
+                t = _safe_join(folder, info.filename)
+                if not t:
+                    continue
+                os.makedirs(os.path.dirname(t), exist_ok=True)
+                try:
+                    with z.open(info) as src, open(t, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    n += 1
+                except Exception:
+                    continue
+    except Exception as e:
+        return 0, type(e).__name__
+    if n == 0 and enc:
+        return 0, "محمي بباسورد"
+    return n, ""
+
+
+def _raw_zip_recover(path, folder):
+    """لو الزيب مقطوع أو السنترال ديركتوري بايظ: نلقط الملفات من الهيدرات المحلية"""
+    import struct as _st, zlib as _zl
+    n = 0
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return 0
+    total = len(data)
+    i = 0
+    while True:
+        i = data.find(b"PK\x03\x04", i)
+        if i < 0 or i + 30 > total:
+            break
+        try:
+            (_v, flags, method, _t, _d, _crc, csize, _us, nlen, xlen) = _st.unpack("<HHHHHIIIHH", data[i + 4:i + 30])
+        except Exception:
+            i += 4
+            continue
+        raw_name = data[i + 30:i + 30 + nlen]
+        try:
+            name = raw_name.decode("utf-8")
+        except Exception:
+            name = raw_name.decode("cp437", "ignore")
+        start = i + 30 + nlen + xlen
+        if (flags & 0x01) or not name or name.endswith("/"):
+            i += 4
+            continue
+        out = None
+        end = start
+        try:
+            if method == 0 and not (flags & 0x08) and csize:
+                end = min(start + csize, total)
+                out = data[start:end]
+            elif method == 8:
+                d = _zl.decompressobj(-15)
+                buf = []
+                p = start
+                while p < total and not d.eof:
+                    chunk = data[p:p + 8192]
+                    buf.append(d.decompress(chunk))
+                    p += len(chunk)
+                if buf:
+                    out = b"".join(buf)
+                end = p - len(d.unused_data) if d.eof else start
+            else:
+                i += 4
+                continue
+        except Exception:
+            i += 4
+            continue
+        if out:
+            t = _safe_join(folder, name)
+            if t:
+                try:
+                    os.makedirs(os.path.dirname(t), exist_ok=True)
+                    with open(t, "wb") as w:
+                        w.write(out)
+                    n += 1
+                except Exception:
+                    pass
+        i = max(end, i + 4)
+    return n
+
+
+def _try_pip(pkg):
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", pkg],
+                           timeout=240, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _count_files(folder):
+    n = 0
+    for _d, _, fs in os.walk(folder):
+        n += len(fs)
+    return n
+
+
+def _extract_with_tool(path, folder, kind):
+    """rar / 7z / tar / gz عبر أدوات النظام لو موجودة"""
+    if kind == "rar":
+        cands = [["unrar", "x", "-o+", "-y", path, folder + "/"],
+                 ["unar", "-f", "-o", folder, path],
+                 ["7z", "x", "-y", "-p", "", "-o" + folder, path],
+                 ["7za", "x", "-y", "-o" + folder, path],
+                 ["bsdtar", "-xf", path, "-C", folder]]
+    elif kind == "7z":
+        cands = [["7z", "x", "-y", "-o" + folder, path],
+                 ["7za", "x", "-y", "-o" + folder, path],
+                 ["7zr", "x", "-y", "-o" + folder, path],
+                 ["bsdtar", "-xf", path, "-C", folder]]
+    else:
+        cands = [["tar", "-xf", path, "-C", folder],
+                 ["bsdtar", "-xf", path, "-C", folder]]
+    for c in cands:
+        try:
+            if not shutil.which(c[0]):
+                continue
+        except Exception:
+            continue
+        try:
+            subprocess.run(c, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _py7zr_extract(path, folder):
+    try:
+        import py7zr
+        with py7zr.SevenZipFile(path, mode="r") as z:
+            z.extractall(folder)
+        return True
+    except Exception:
+        return False
+
+
+_KIND_AR = {"rar": "RAR", "7z": "7z", "gzip": "GZ", "bzip2": "BZ2", "xz": "XZ",
+            "tar": "TAR", "zip": "ZIP", "sqlite": "ملف جلسة SQLite",
+            "empty": "ملف فاضي 0 بايت", "unknown": "صيغة مش معروفة"}
+
+ARCHIVE_EXTS = (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz")
+
+_IMPORT_CAP = None
+def _import_cap():
+    """سقف واحد لكل البوت: 8 جلسات بتتفتح في نفس الوقت مهما كان عدد الدفعات"""
+    global _IMPORT_CAP
+    if _IMPORT_CAP is None:
+        _IMPORT_CAP = asyncio.Semaphore(8)
+    return _IMPORT_CAP
+
+
+def extract_archive(path, folder):
+    """يفك أي أرشيف ويرجع (نجح؟, رسالة خطأ بالعربي)"""
+    kind = detect_archive(path)
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        size = 0
+    mb = size / 1048576.0
+    if kind == "empty":
+        return False, "الملف وصل فاضي (0 بايت) — التحميل ما كمّلش، ابعته تاني"
+    if kind == "zip":
+        n, err = _zip_extract(path, folder)
+        if n:
+            return True, ""
+        n = _raw_zip_recover(path, folder)
+        if n:
+            return True, ""
+        if err == "محمي بباسورد":
+            return False, "الملف محمي بباسورد — شيل الباسورد وابعته تاني"
+        return False, f"الـ ZIP ناقص/بايظ ({err or 'فاضي'}) — الحجم اللي وصل {mb:.1f} ميجا، ابعته تاني كامل"
+    if kind in ("rar", "7z", "tar", "gzip", "bzip2", "xz"):
+        before = _count_files(folder)
+        ok = _extract_with_tool(path, folder, kind)
+        if _count_files(folder) <= before and kind == "7z":
+            ok = _py7zr_extract(path, folder)
+            if _count_files(folder) <= before and _try_pip("py7zr"):
+                ok = _py7zr_extract(path, folder)
+        if ok and _count_files(folder) > before:
+            return True, ""
+        if kind == "rar":
+            return False, f"ده ملف RAR (حجمه {mb:.1f} ميجا) — افتحه بـ ZArchiver واعمله ضغط ZIP وابعته"
+        return False, f"ده ملف {_KIND_AR.get(kind, kind)} (حجمه {mb:.1f} ميجا) — حوّله ZIP وابعته"
+    head = _read_head(path, 8).hex() or "—"
+    return False, f"ده مش أرشيف ({_KIND_AR.get(kind, kind)} — بدايته {head}، حجمه {mb:.2f} ميجا)"
+
+
+def session_file_info(path):
+    """يقرأ أي ملف جلسة (Telethon أو Pyrogram) ويطلع dc_id + auth_key"""
+    con = None
+    try:
+        con = sqlite3.connect(path)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
+        row = con.execute("SELECT dc_id, auth_key FROM sessions LIMIT 1").fetchone()
+    except Exception:
+        return None
+    finally:
+        try: con.close()
+        except: pass
+    if not row or not row[1]: return None
+    key = bytes(row[1])
+    if len(key) != 256: return None
+    if "server_address" in cols: kind = "telethon"
+    elif "api_id" in cols: kind = "pyrogram"
+    else: return None
+    try: dc = int(row[0] or 2)
+    except: dc = 2
+    if dc not in (1, 2, 3, 4, 5): dc = 2
+    return {"kind": kind, "dc_id": dc, "auth_key": key}
+
+_JSON_PW_KEYS = ("twoFA", "twofa", "two_fa", "two_step", "twoStep", "2fa", "password", "pass", "passwd")
+
+def _norm_skey(name):
+    """اسم ملف الجلسة بشكل موحّد: من غير مسار ولا + ولا .session"""
+    n = str(name or "").replace("\\", "/").split("/")[-1].strip().lower()
+    for suf in (".session", ".json", ".txt"):
+        if n.endswith(suf):
+            n = n[:-len(suf)]
+    return n.lstrip("+").strip(" _-")
+
+def session_meta_from_json(path):
+    """يقرأ ملف JSON المرافق: باسورد التحقق بخطوتين + api_id/api_hash + مفاتيح المطابقة"""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            j = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(j, dict):
+        return None
+    pw = ""
+    for k in _JSON_PW_KEYS:
+        v = j.get(k)
+        if isinstance(v, str) and v.strip():
+            pw = v.strip()
+            break
+    try:
+        api_id = int(j.get("app_id") or j.get("api_id") or j.get("apiId") or 0)
+    except Exception:
+        api_id = 0
+    api_hash = str(j.get("app_hash") or j.get("api_hash") or j.get("apiHash") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash or ""):
+        api_hash = ""
+    if not api_hash:
+        api_id = 0
+    keys = set()
+    for cand in (j.get("session_file"), j.get("session"), j.get("phone"), j.get("user_id"),
+                 os.path.splitext(os.path.basename(path))[0]):
+        n = _norm_skey(cand)
+        if n:
+            keys.add(n)
+    return {"pw": pw, "api_id": api_id, "api_hash": api_hash, "keys": keys}
+
+def build_pyrogram_session(dst, dc_id, auth_key, api_id, user_id=1):
+    """يحوّل جلسة Telethon إلى ملف جلسة يقرأه Pyrogram"""
+    if os.path.exists(dst):
+        try: os.remove(dst)
+        except: pass
+    con = sqlite3.connect(dst)
+    try:
+        con.executescript(PYRO_SCHEMA)
+        con.executescript(PYRO_UNAME_SCHEMA)
+        con.execute("INSERT OR REPLACE INTO version VALUES (4)")
+        con.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (int(dc_id), int(api_id), 0, auth_key, int(time.time()), int(user_id or 1), 0))
+        con.commit()
+    finally:
+        con.close()
+
 def solve_captcha_numbers(text):
     if not text: return None
     for p in [r'كم ناتج[:\s]*(\d+)\s*([+\-*])\s*(\d+)', r'حل المسألة[:\s]*(\d+)\s*([+\-*])\s*(\d+)', r'حل المسأله[:\s]*(\d+)\s*([+\-*])\s*(\d+)', r'الرقم التالي[:\s]*(\d{4,6})', r'أرسل الرقم[:\s]*(\d{4,6})', r'ارسل الرقم[:\s]*(\d{4,6})', r'(\d{4,6})']:
@@ -284,21 +715,15 @@ def extract_target_emoji(text):
 
 def find_emoji_button(buttons, target_emoji):
     if not target_emoji or not buttons: return None
-    flat = []
-    for item in buttons:
-        if isinstance(item, (list, tuple)): flat.extend(list(item))
-        else: flat.append(item)
-    ranked = rank_captcha_buttons(flat, [{"raw": target_emoji, "emoji": None}])
-    if ranked and ranked[0]["score"] >= 89:
-        return ranked[0]["btn"]
     target_norm = normalize_emoji(target_emoji)
-    for btn in flat:
-        btn_text = (getattr(btn, "text", "") or "")
-        if target_emoji in btn_text: return btn
-        btn_norm = normalize_emoji(btn_text)
-        if target_norm and target_norm in btn_norm: return btn
-        for be in extract_all_emojis(btn_text):
-            if normalize_emoji(be) == target_norm: return btn
+    for row in buttons:
+        for btn in row:
+            btn_text = btn.text or ""
+            if target_emoji in btn_text: return btn
+            btn_norm = normalize_emoji(btn_text)
+            if target_norm and target_norm in btn_norm: return btn
+            for be in extract_all_emojis(btn_text):
+                if normalize_emoji(be) == target_norm: return btn
     return None
 
 def solve_math_captcha(text):
@@ -320,142 +745,223 @@ def is_emoji_captcha_text(text):
     keywords = ["الرمز", "الهدف", "الإيموجي", "الايموجي", "اضغط على", "المشابه", "يشبه", "اختر", "تحقق", "لست روبوت", "ليس روبوت"]
     return any(k in text for k in keywords)
 
-# ══════════════════════════════════════════════════════════════════
-# 🎯 محلل كابتشا الإيموجي — يقرأ الرمز المطلوب ويطابقه فعلياً (بدون تخمين)
-# ══════════════════════════════════════════════════════════════════
-_CUSTOM_EMOJI_CACHE = {}
+# ═══════════════════════════════════════════════════════════════
+#  محرك كابتشا الإيموجي المميز (Premium / Custom Emoji Captcha)
+#  يطابق معرّف الإيموجي (document_id) بدل التخمين، ويتعلّم تلقائياً
+# ═══════════════════════════════════════════════════════════════
+import hashlib
 
-def _u16_slice(text, offset, length):
-    """قص مقطع من النص بإزاحة تليجرام (UTF-16)"""
-    if not text or offset is None or not length or length <= 0:
-        return ""
+CAP_MAP_FILE = os.path.join(BASE, "captcha_map.json")
+CAP_LOG_FILE = os.path.join(BASE, "captcha_debug.log")
+CAP_MAP = None
+
+def _cap_load():
+    global CAP_MAP
+    if CAP_MAP is None:
+        try:
+            with open(CAP_MAP_FILE, encoding="utf-8") as f:
+                CAP_MAP = json.load(f)
+            if not isinstance(CAP_MAP, dict):
+                CAP_MAP = {}
+        except Exception:
+            CAP_MAP = {}
+    return CAP_MAP
+
+def _cap_save():
     try:
-        raw = text.encode("utf-16-le", "ignore")
-        seg = raw[offset * 2:(offset + length) * 2].decode("utf-16-le", "ignore")
-        if seg and seg.strip():
-            return seg
+        os.makedirs(os.path.dirname(CAP_MAP_FILE), exist_ok=True)
+        tmp = CAP_MAP_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_cap_load(), f, ensure_ascii=False)
+        os.replace(tmp, CAP_MAP_FILE)
     except Exception:
         pass
+
+def cap_log(line):
+    """سجل تشخيصي — يفيدنا نعرف شكل الإيموجي اللي يوصله تلجرام"""
     try:
-        return text[offset:offset + length]
+        os.makedirs(os.path.dirname(CAP_LOG_FILE), exist_ok=True)
+        if os.path.exists(CAP_LOG_FILE) and os.path.getsize(CAP_LOG_FILE) > 400000:
+            os.replace(CAP_LOG_FILE, CAP_LOG_FILE + ".1")
+        with open(CAP_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%d/%m %H:%M:%S')}] {line}\n")
+    except Exception:
+        pass
+
+def _plain(t):
+    try:
+        return str(t or "")
     except Exception:
         return ""
 
-def _clean_txt(s):
-    if s is None: return ""
-    s = str(s)
-    s = s.replace("\ufe0f", "").replace("\ufe0e", "").replace("\u200d", "")
-    s = s.replace("\u2060", "").replace("\u00a0", " ")
-    return s.strip()
-
-def _looks_custom_emoji(e):
-    if getattr(e, "custom_emoji_id", None): return True
-    t = getattr(e, "type", None)
-    return getattr(t, "name", "") == "CUSTOM_EMOJI"
-
-def message_entities(msg):
-    ents = []
-    for name in ("entities", "caption_entities"):
-        try:
-            v = getattr(msg, name, None)
-            if v: ents.extend(list(v))
-        except Exception: pass
-    return ents
-
-def custom_emoji_parts(msg):
-    """أجزاء إيموجي البريميوم داخل الرسالة: [(الرمز البديل, الإزاحة, custom_emoji_id)]"""
-    text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "")
+def msg_custom_emojis(msg):
+    """يرجّع [(doc_id, alt_char)] لكل إيموجي مميز داخل نص الرسالة"""
     out = []
-    for e in message_entities(msg):
-        if not _looks_custom_emoji(e): continue
-        out.append((_u16_slice(text, getattr(e, "offset", 0), getattr(e, "length", 0)),
-                    getattr(e, "offset", 0) or 0,
-                    getattr(e, "custom_emoji_id", None)))
-    out.sort(key=lambda x: x[1])
+    txt = _plain(msg.text or msg.caption)
+    ents = list(getattr(msg, "entities", None) or []) + list(getattr(msg, "caption_entities", None) or [])
+    for ent in ents:
+        cid = getattr(ent, "custom_emoji_id", None)
+        if not cid:
+            continue
+        alt = ""
+        try:
+            off = int(getattr(ent, "offset", 0) or 0)
+            ln = int(getattr(ent, "length", 1) or 1)
+            if 0 <= off < len(txt):
+                alt = txt[off:off + ln]
+        except Exception:
+            pass
+        out.append((int(cid), alt))
+    for m in re.finditer(r"emoji-id=[\"\']?(\d{10,})", txt):
+        out.append((int(m.group(1)), ""))
     return out
 
-def keyboard_rows(msg):
-    """صفوف الأزرار (inline أو reply) — يمنع الانهيار عند لوحة الردود"""
-    kb = getattr(msg, "reply_markup", None)
-    if kb is None: return []
-    rows = getattr(kb, "inline_keyboard", None)
-    if not rows: rows = getattr(kb, "keyboard", None)
-    return list(rows or [])
+def cap_target(msg):
+    """الرمز المطلوب: {'doc': id|None, 'alt': char|None}"""
+    txt = _plain(msg.text or msg.caption)
+    items = msg_custom_emojis(msg)
+    doc = None
+    alt = None
+    if items:
+        digits = re.sub(r"\D", "", txt)
+        # لو أكثر من إيموجي مميز: نختار الأقرب لكلمات الدلالة (الرمز / اضغط على)
+        chosen = items[-1]
+        for kw in ("الرمز", "الهدف", "اضغط على", "الإيموجي", "الايموجي", "اختر"):
+            pos = txt.find(kw)
+            if pos < 0:
+                continue
+            best_off = 10 ** 9
+            for cid, a in items:
+                p = txt.find(a) if a else -1
+                if p > pos and p - pos < best_off:
+                    best_off = p - pos
+                    chosen = (cid, a)
+            if chosen:
+                break
+        doc = chosen[0]
+        alt = chosen[1] or None
+    if not alt:
+        alt = extract_target_emoji(txt) or extract_emoji_from_captcha(txt)
+    return {"doc": doc, "alt": alt, "raw": txt, "digits": digits if items else ""}
 
-def keyboard_buttons(msg):
-    """يرجع (الأزرار, النوع): inline أو reply أو none — يدعم لوحة الردود"""
-    kb = getattr(msg, "reply_markup", None)
-    if kb is None: return [], "none"
-    rows = getattr(kb, "inline_keyboard", None)
-    if rows:
-        return [b for row in rows for b in row if b is not None], "inline"
-    rows = getattr(kb, "keyboard", None)
-    if rows:
-        return [b for row in rows for b in row if b is not None], "reply"
-    return [], "none"
+def cap_button_info(btn):
+    """(doc_ids, text, cb_str) لزر واحد"""
+    t = _plain(getattr(btn, "text", ""))
+    docs = [int(m.group(1)) for m in re.finditer(r"emoji-id=[\"\']?(\d{10,})", t)]
+    cid = getattr(btn, "custom_emoji_id", None)
+    if cid:
+        try:
+            docs.append(int(cid))
+        except Exception:
+            pass
+    cb = getattr(btn, "callback_data", None)
+    try:
+        cbs = cb.hex() if isinstance(cb, (bytes, bytearray)) else _plain(cb)
+    except Exception:
+        cbs = ""
+    return docs, t, cbs
 
-def _is_emoji_cp(cp):
-    return (0x1F000 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF or
-            0x2B00 <= cp <= 0x2BFF or 0x1F1E6 <= cp <= 0x1F1FF or
-            0x2190 <= cp <= 0x21FF or 0x2900 <= cp <= 0x297F or
-            0x00A9 == cp or 0x00AE == cp or 0x203C == cp or 0x2049 == cp or
-            0x2122 == cp or 0x2139 == cp or 0x3030 == cp or
-            cp in (0x2764, 0x2763, 0x2B50, 0x2B55, 0x25AA, 0x25AB, 0x25FE, 0x25FD))
+def cap_sig(btns):
+    """بصمة ثابتة لطقم الأزرار — مفتاح الكاش"""
+    parts = []
+    for b in btns:
+        docs, t, cbs = cap_button_info(b)
+        parts.append(f"{t.strip()}|{re.sub(r'[0-9a-f]{8,}', '#', cbs)}")
+    return hashlib.sha1("▮".join(parts).encode("utf-8")).hexdigest()[:14]
 
-def emoji_tokens(text):
-    """يستخرج كل الإيموجيات من نص (مع دعم ZWJ)"""
-    toks, cur = [], ""
-    for ch in (text or ""):
-        if _is_emoji_cp(ord(ch)) or (ch in ("\ufe0f", "\u200d") and cur):
-            cur += ch
-        else:
-            c = _clean_txt(cur)
-            if c: toks.append(c)
-            cur = ""
-    c = _clean_txt(cur)
-    if c: toks.append(c)
-    return toks
+def _hex_of(s):
+    try:
+        return s.encode("utf-8").hex()
+    except Exception:
+        return ""
 
-def rank_captcha_buttons(buttons, targets):
-    """يرتب الأزرار حسب دقة المطابقة مع الرمز المطلوب (100 = مطابقة مؤكدة)"""
-    scored = []
-    t_texts, t_emojis = [], []
-    for t in targets:
-        raw = _clean_txt(t.get("raw"))
-        if raw: t_texts.append(raw)
-        emo = _clean_txt(t.get("emoji"))
-        if emo: t_emojis.append(emo)
-        for e in emoji_tokens(t.get("raw")):
-            if e not in t_emojis: t_emojis.append(e)
-    for btn in buttons:
-        btext = getattr(btn, "text", "") or ""
-        if not isinstance(btext, str): btext = str(btext)
-        bclean = _clean_txt(btext)
-        b_emojis = emoji_tokens(btext)
-        best, why = 0, ""
-        for tt in t_texts:
-            if bclean and bclean == tt: best, why = max((best, why), (100, "تطابق تام"))
-            elif tt and tt in bclean:   best, why = max((best, why), (93, "الزر يحتوي الرمز"))
-            elif bclean and len(bclean) >= 2 and bclean in tt:
-                best, why = max((best, why), (89, "الرمز يحتوي الزر"))
-        for te in t_emojis:
-            if te in b_emojis: best, why = max((best, why), (96, "إيموجي مطابق"))
-            else:
-                for be in b_emojis:
-                    if _clean_txt(be)[:1] and _clean_txt(be)[:1] == _clean_txt(te)[:1]:
-                        best, why = max((best, why), (74, "نفس عائلة الإيموجي"))
-        if best == 0:
-            for tt in t_texts:
-                if not tt: continue
+def cap_pick(infos, tgt):
+    """مطابقة حاسمة: (index, method) أو (None, '')"""
+    doc = tgt.get("doc")
+    alt = tgt.get("alt")
+    # 1) معرّف الإيموجي داخل نص الزر
+    if doc:
+        for i, (docs, t, cbs) in enumerate(infos):
+            if doc in docs:
+                return i, "doc-in-text"
+        # 2) معرّف الإيموجي داخل بيانات الزر (hex أو نص أو بايتات big-endian)
+        sd = str(doc)
+        hd = _hex_of(sd)
+        try:
+            be = int(doc).to_bytes(8, "big")
+        except Exception:
+            be = b""
+        for i, (docs, t, cbs) in enumerate(infos):
+            if not cbs:
+                continue
+            if sd in cbs or (hd and hd in cbs.lower()):
+                return i, "doc-in-data"
+            if be and cbs:
                 try:
-                    import difflib as _dl
-                    r = _dl.SequenceMatcher(None, bclean, tt).ratio()
+                    if be.hex() in cbs.lower():
+                        return i, "doc-in-data"
                 except Exception:
-                    r = 0
-                if r >= 0.6: best, why = max((best, why), (int(65 * r), "تشابه نصي"))
-        scored.append({"score": best, "btn": btn, "why": why, "text": btext})
-    scored.sort(key=lambda x: -x["score"])
-    return scored
+                    pass
+    # 3) الحرف البديل (لو زر واحد بس يطابقه)
+    if alt:
+        want = normalize_emoji(alt)
+        hits = []
+        for i, (docs, t, cbs) in enumerate(infos):
+            bt = normalize_emoji(t)
+            if want and (want == bt or want in bt):
+                hits.append(i)
+            elif want and any(normalize_emoji(e) == want for e in extract_all_emojis(t)):
+                hits.append(i)
+        hits = sorted(set(hits))
+        if len(hits) == 1:
+            return hits[0], "alt"
+    return None, ""
+
+def cap_cache_get(bot_username, sig, doc):
+    if not doc:
+        return None
+    m = _cap_load().get(f"{bot_username}|{sig}") or {}
+    v = m.get(str(doc))
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except Exception:
+        return None
+
+def cap_cache_set(bot_username, sig, doc, idx):
+    if not doc:
+        return
+    key = f"{bot_username}|{sig}"
+    m = _cap_load()
+    d = m.setdefault(key, {})
+    d[str(doc)] = int(idx)
+    if len(d) > 400:
+        for k in list(d.keys())[:150]:
+            d.pop(k, None)
+    _cap_save()
+
+def cap_neg_get(bot_username, sig, doc):
+    if not doc:
+        return set()
+    m = _cap_load().get("neg|" + f"{bot_username}|{sig}") or {}
+    try:
+        return set(int(x) for x in (m.get(str(doc)) or []))
+    except Exception:
+        return set()
+
+def cap_neg_add(bot_username, sig, doc, idx):
+    if not doc:
+        return
+    key = "neg|" + f"{bot_username}|{sig}"
+    m = _cap_load()
+    d = m.setdefault(key, {})
+    lst = d.setdefault(str(doc), [])
+    lst = [int(x) for x in lst]
+    if int(idx) not in lst:
+        lst.append(int(idx))
+    d[str(doc)] = lst[:12]
+    _cap_save()
 
 def parse_message_link(link):
     link = link.replace("https://t.me/", "").replace("http://t.me/", "").strip()
@@ -514,260 +1020,6 @@ async def post_comment(client, channel_id, msg_id, text, name=""):
 
 cancel_flags = {}
 
-# ══════════════════════════════════════════════════════════════════
-# 👑 المالكون (الأساسي + الثانوي) — كلهم نفس الصلاحيات
-# ══════════════════════════════════════════════════════════════════
-def bot_client():
-    """بوت الإدارة (اللي يرسل للمالكين)"""
-    return getattr(send_log, "_client", None)
-
-def owners_text():
-    return " / ".join(str(o) for o in OWNER_IDS)
-
-# ══════════════════════════════════════════════════════════════════
-# 🔐 إنقاذ الكابتشا — إذا البوت ما عرف يحلها تروح للمالك،
-#     وأول جواب يختاره ينطبق على باقي الحسابات تلقائياً
-# ══════════════════════════════════════════════════════════════════
-try:
-    CAPTCHA_TIMEOUT = int(os.environ.get("CAPTCHA_TIMEOUT", "300") or 300)
-except Exception:
-    CAPTCHA_TIMEOUT = 300
-CAPTCHA_SKIP_COOLDOWN = 90  # بعد «تخطي» ما نزعج المالك بنفس الكابتشا فوراً
-captcha_queue = {}       # token -> {"result":..., "choices":[...], "kind":...}
-captcha_prompts = {}     # token -> [(chat_id, msg_id)]
-captcha_text_wait = {}   # owner_uid -> token
-captcha_locks = {}       # key -> asyncio.Lock
-captcha_saved_mem = {}   # key -> آخر جواب محفوظ بالذاكرة
-captcha_skip_until = {}  # key -> وقت انتهاء التخطي
-
-def _cap_key(k):
-    return f"cap2_{abs(hash(str(k))) % 1000000}"
-
-def save_captcha_answer(key, answer):
-    try:
-        if isinstance(answer, str): answer = {"emoji": answer}
-        if not isinstance(answer, dict): return
-        db.set_setting(_cap_key(key), json.dumps(answer, ensure_ascii=False))
-        captcha_saved_mem[str(key)] = answer
-    except Exception as e:
-        print(f"⚠️ save_captcha: {e}")
-
-def get_captcha_answer(key):
-    try:
-        if str(key) in captcha_saved_mem: return captcha_saved_mem[str(key)]
-        v = db.get_setting(_cap_key(key))
-        if not v: return None
-        try: return json.loads(v)
-        except Exception: return {"emoji": str(v)}
-    except Exception:
-        return None
-
-def captcha_choices(msg):
-    """(النوع, الخيارات) — يدعم الأزرار المدمجة ولوحة الردود"""
-    if msg is None: return "none", []
-    btns, kind = keyboard_buttons(msg)
-    out = []
-    for i, b in enumerate(btns):
-        out.append({"idx": i, "btn": b, "text": (getattr(b, "text", "") or "").strip()})
-    return ("none" if not out else kind), out
-
-def match_saved_choice(choices, saved):
-    """يطابق جواب محفوظ مع أزرار كابتشا جديدة"""
-    if not choices or not saved: return None
-    if isinstance(saved, str):
-        try: saved = json.loads(saved)
-        except Exception: saved = {"emoji": saved}
-    if not isinstance(saved, dict): return None
-    emo = _clean_txt(saved.get("emoji") or "")
-    txt = _clean_txt(saved.get("text") or "")
-    if emo:
-        for o in choices:
-            for e in emoji_tokens(o["text"]):
-                if _clean_txt(e) == emo: return o
-        for o in choices:
-            if emo and emo in _clean_txt(o["text"]): return o
-    if txt:
-        for o in choices:
-            if _clean_txt(o["text"]) == txt: return o
-        for o in choices:
-            t2 = _clean_txt(o["text"])
-            if t2 and (txt in t2 or t2 in txt): return o
-    idx = saved.get("idx")
-    if isinstance(idx, int) and 0 <= idx < len(choices):
-        return choices[idx]
-    return None
-
-async def tap_choice(user_client, msg, bot_username, kind, opt):
-    """يضغط الخيار المطلوب على حساب مستخدم"""
-    btn = opt.get("btn")
-    if btn is None: return False
-    try:
-        if kind == "reply":
-            txt = (getattr(btn, "text", "") or "").strip()
-            if not txt: return False
-            await user_client.send_message(bot_username, txt)
-            await asyncio.sleep(0.6); return True
-        cb = getattr(btn, "callback_data", None)
-        if cb:
-            await user_client.request_callback_answer(bot_username, msg.id, cb)
-            await asyncio.sleep(0.6); return True
-        txt = (getattr(btn, "text", "") or "").strip()
-        if txt:
-            await msg.click(txt); await asyncio.sleep(0.6); return True
-    except Exception as e:
-        print(f"⚠️ tap_choice: {e}")
-    return False
-
-async def ask_owners_captcha(bot, user_client, target_msg, bot_username, name="", reason=""):
-    """يبعت صورة الكابتشا + خياراتها لكل المالكين. أول جواب يفوز.
-    يرجع {"choice": opt} أو {"text": "..."} أو None (تخطي / انتهى الوقت)"""
-    kind, choices = captcha_choices(target_msg)
-    token = f"{int(time.time()*1000)}{random.randint(10,99)}"
-    entry = {"result": None, "created": time.time(), "choices": choices, "kind": kind}
-    captcha_queue[token] = entry
-    captcha_prompts[token] = []
-
-    rows, row = [], []
-    for o in choices[:12]:
-        lab = o["text"] or f"#{o['idx']+1}"
-        row.append(InlineKeyboardButton(f"{o['idx']+1}. {lab}"[:60],
-                                        callback_data=f"capck_{token}_{o['idx']}"))
-        if len(row) == 3:
-            rows.append(row); row = []
-    if row: rows.append(row)
-    rows.append([InlineKeyboardButton("⏭ تخطي", callback_data=f"capck_{token}_skip")])
-    markup = InlineKeyboardMarkup(rows)
-
-    head = (
-        "🔐 <b>كابتشا — البوت ما عرف يحلها</b>\n\n"
-        f"👤 <b>الحساب:</b> <code>{name or '؟'}</code>\n"
-        f"🤖 <b>البوت:</b> <code>@{bot_username}</code>\n"
-    )
-    if reason: head += f"🤔 <b>السبب:</b> {reason}\n"
-    if choices:
-        head += "\n👇 <b>اضغط الخيار الصح — جوابك ينحفظ وينطبق على باقي الحسابات.</b>\n✍️ أو أرسل الجواب كنص."
-    else:
-        head += "\n✍️ <b>أرسل الجواب كنص هنا.</b>"
-
-    sent = 0
-    for owner in OWNER_IDS:
-        m = None
-        try:
-            if target_msg is not None and getattr(target_msg, "photo", None) is not None:
-                try:
-                    m = await bot.send_photo(owner, target_msg.photo.file_id,
-                                             caption=head, reply_markup=markup)
-                except Exception as e:
-                    print(f"⚠️ cap photo(file_id): {e}")
-                    m = None
-                if m is None and user_client is not None:
-                    try:
-                        path = f"{TEMP}/cap_{token}_{owner}.jpg"
-                        got = await user_client.download_media(target_msg, file_name=path)
-                        if got:
-                            m = await bot.send_photo(owner, got, caption=head, reply_markup=markup)
-                            try: os.remove(got)
-                            except Exception: pass
-                    except Exception as e:
-                        print(f"⚠️ cap photo(dl): {e}")
-                        m = None
-            if m is None:
-                m = await bot.send_message(owner, head, reply_markup=markup)
-        except Exception as e:
-            print(f"⚠️ cap send {owner}: {e}")
-            m = None
-        if m is not None:
-            sent += 1
-            captcha_prompts[token].append((owner, m.id))
-            captcha_text_wait[owner] = token
-
-    if not sent:
-        captcha_queue.pop(token, None); captcha_prompts.pop(token, None)
-        return None
-
-    deadline = time.time() + max(30, CAPTCHA_TIMEOUT)
-    out = None
-    while time.time() < deadline:
-        await asyncio.sleep(0.4)
-        r = entry.get("result")
-        if r == "skip":
-            out = None; break
-        if r:
-            out = r; break
-
-    for (chat_id, mid) in captcha_prompts.get(token, []):
-        try: await bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
-        except Exception: pass
-        if captcha_text_wait.get(chat_id) == token: captcha_text_wait.pop(chat_id, None)
-    captcha_prompts.pop(token, None)
-    captcha_queue.pop(token, None)
-    return out
-
-async def rescue_captcha_with_owner(bot, user_client, target_msg, bot_username,
-                                    name="", cache_key=None, reason=""):
-    """جواب محفوظ → وإلا سؤال المالكين. يرجع (ok, desc, saved)"""
-    key = cache_key or bot_username
-    bot = bot or bot_client()
-    if target_msg is None:
-        return False, f"❌ {name} - ماكو رسالة كابتشا", None
-    if bot is None:
-        return False, f"❌ {name} - بوت الإدارة مو جاهز", None
-
-    kind, choices = captcha_choices(target_msg)
-    lock = captcha_locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock(); captcha_locks[key] = lock
-
-    # 0) المالك تخطى نفس الكابتشا قبل شوي؟
-    if captcha_skip_until.get(key, 0) > time.time():
-        return False, f"❌ {name} - متخطاة (بانتظار جواب جديد)", None
-
-    # 1) جواب محفوظ من قبل؟ نطبقه على طول
-    saved = get_captcha_answer(key)
-    pick = match_saved_choice(choices, saved)
-    if pick and await tap_choice(user_client, target_msg, bot_username, kind, pick):
-        return True, f"✅ {name} - جواب محفوظ", saved
-
-    # 2) سؤال المالكين — واحد بس بالمرة (الباقي ينتظرون الجواب)
-    async with lock:
-        saved = get_captcha_answer(key)
-        pick = match_saved_choice(choices, saved)
-        if pick and await tap_choice(user_client, target_msg, bot_username, kind, pick):
-            return True, f"✅ {name} - جواب محفوظ", saved
-
-        if captcha_skip_until.get(key, 0) > time.time():
-            return False, f"❌ {name} - متخطاة (بانتظار جواب جديد)", None
-
-        ans = await ask_owners_captcha(bot, user_client, target_msg, bot_username, name, reason)
-        if not ans:
-            captcha_skip_until[key] = time.time() + CAPTCHA_SKIP_COOLDOWN
-            return False, f"❌ {name} - ما وصل جواب (تخطي)", None
-
-        if ans.get("text") and not ans.get("choice"):
-            txt = str(ans["text"]).strip()
-            if not txt: return False, f"❌ {name} - جواب فاضي", None
-            try:
-                await user_client.send_message(bot_username, txt)
-                await asyncio.sleep(0.6)
-            except Exception as e:
-                return False, f"❌ {name} - {type(e).__name__}", None
-            data = {"text": txt}
-            save_captcha_answer(key, data)
-            return True, f"✅ {name} - يدوي: {txt}", data
-
-        opt = ans.get("choice")
-        if not opt:
-            return False, f"❌ {name} - جواب غير مفهوم", None
-        if not await tap_choice(user_client, target_msg, bot_username, kind, opt):
-            return False, f"❌ {name} - فشل الضغط", None
-        emos = emoji_tokens(opt.get("text") or "")
-        data = {"emoji": (emos[0] if emos else ""),
-                "text": opt.get("text") or "",
-                "idx": opt.get("idx")}
-        save_captcha_answer(key, data)
-        lab = _clean_txt(data.get("emoji") or data.get("text") or "") or "؟"
-        return True, f"✅ {name} - يدوي: {lab}", data
-
 # ═══════════════════════════════════════════════════════════
 # 🖼 كابتشا يدوي — قائمة انتظار (تدعم 16+ بنفس الوقت)
 # ═══════════════════════════════════════════════════════════
@@ -798,118 +1050,142 @@ async def send_captcha_to_owner(bot_client, buttons_data, caption="",
             f"👇 **اضغط على الزر الصحيح:**"
         )
 
-        msg = None
-
-        # محاولة 1: إرسال الصورة بـ file_id مباشرة
-        if target_msg and target_msg.photo:
-            try:
-                msg = await bot_client.send_photo(
-                    chat_id=OWNER_ID,
-                    photo=target_msg.photo.file_id,
-                    caption=text,
-                    reply_markup=markup
-                )
-                print(f"[{caption}] ✅ صورة أُرسلت (file_id)")
-            except Exception as e:
-                print(f"[{caption}] ⚠️ إرسال مباشر فشل: {e}")
-                msg = None
-
-        # محاولة 2: تنزيل الصورة ورفعها
-        if not msg and user_client and target_msg and target_msg.photo:
+        # تنزيل الصورة مرة واحدة (لو احتجناها) ثم إرسالها لكل المالكين
+        local_file = None
+        if user_client and target_msg and getattr(target_msg, "photo", None):
             try:
                 temp_path = f"{TEMP}/cap_{int(time.time())}_{abs(hash(caption)) % 10000}.jpg"
-                file_path = await user_client.download_media(target_msg, file_name=temp_path)
-                msg = await bot_client.send_photo(
-                    chat_id=OWNER_ID,
-                    photo=file_path,
-                    caption=text,
-                    reply_markup=markup
-                )
-                try: os.remove(file_path)
-                except: pass
-                print(f"[{caption}] ✅ صورة أُرسلت (تنزيل)")
+                local_file = await user_client.download_media(target_msg, file_name=temp_path)
             except Exception as e:
-                print(f"[{caption}] ⚠️ تنزيل/رفع فشل: {e}")
-                msg = None
+                print(f"[{caption}] ⚠️ تنزيل الصورة فشل: {e}")
+                local_file = None
 
-        # محاولة 3: نص فقط
-        if not msg:
-            try:
-                msg = await bot_client.send_message(
-                    chat_id=OWNER_ID,
-                    text=text + "\n\n⚠️ (تعذر جلب الصورة)",
-                    reply_markup=markup
-                )
-            except Exception as e:
-                print(f"[{caption}] ❌ فشل كامل: {e}")
-                return None
+        sent = []  # [(owner_id, msg)]
+        for oid in OWNER_IDS:
+            msg = None
+            # محاولة 1: file_id مباشرة
+            if target_msg and getattr(target_msg, "photo", None):
+                try:
+                    msg = await bot_client.send_photo(
+                        chat_id=oid,
+                        photo=target_msg.photo.file_id,
+                        caption=text,
+                        reply_markup=markup
+                    )
+                    print(f"[{caption}] ✅ صورة أُرسلت لـ {oid} (file_id)")
+                except Exception as e:
+                    print(f"[{caption}] ⚠️ إرسال مباشر لـ {oid} فشل: {e}")
+                    msg = None
+            # محاولة 2: الملف المنزّل
+            if not msg and local_file:
+                try:
+                    msg = await bot_client.send_photo(
+                        chat_id=oid,
+                        photo=local_file,
+                        caption=text,
+                        reply_markup=markup
+                    )
+                    print(f"[{caption}] ✅ صورة أُرسلت لـ {oid} (تنزيل)")
+                except Exception as e:
+                    print(f"[{caption}] ⚠️ رفع الصورة لـ {oid} فشل: {e}")
+                    msg = None
+            # محاولة 3: نص فقط
+            if not msg:
+                try:
+                    msg = await bot_client.send_message(
+                        chat_id=oid,
+                        text=text + "\n\n⚠️ (تعذر جلب الصورة)",
+                        reply_markup=markup
+                    )
+                except Exception as e:
+                    print(f"[{caption}] ❌ فشل الإرسال لـ {oid}: {e}")
+                    msg = None
+            if msg:
+                pending_captchas[(oid, msg.id)] = {
+                    "result": None,
+                    "caption": caption,
+                    "created_at": time.time()
+                }
+                sent.append((oid, msg))
 
-        # سجّل الانتظار بمفتاح msg.id — يدعم تعدد الكابتشات
-        pending_captchas[msg.id] = {
-            "result": None,
-            "caption": caption,
-            "created_at": time.time()
-        }
+        if local_file:
+            try: os.remove(local_file)
+            except: pass
 
-        print(f"[{caption}] ⏳ بانتظار اختيارك (msg_id: {msg.id})...")
+        if not sent:
+            return None
 
-        # انتظار بلا حدود
+        print(f"[{caption}] ⏳ بانتظار الاختيار من المالكين: {OWNER_IDS_TXT}")
+
+        # انتظار بلا حدود — أول اختيار من أي مالك يفوز
+        sent_keys = {(oid, msg.id) for oid, msg in sent}
+        result = None
         while True:
             await asyncio.sleep(0.3)
-            data = pending_captchas.get(msg.id)
-            if not data:
-                return None
-            if data.get("result") is not None:
-                result = data["result"]
-                try:
-                    await bot_client.edit_message_reply_markup(
-                        chat_id=OWNER_ID,
-                        message_id=msg.id,
-                        reply_markup=None
-                    )
-                except: pass
-                pending_captchas.pop(msg.id, None)
-                return result
+            for key in sent_keys:
+                data = pending_captchas.get(key)
+                if data and data.get("result") is not None:
+                    result = data["result"]
+                    break
+            if result is not None:
+                break
+
+        # تنظيف الرسائل عند كل المالكين
+        for oid, msg in sent:
+            try:
+                await bot_client.edit_message_reply_markup(
+                    chat_id=oid,
+                    message_id=msg.id,
+                    reply_markup=None
+                )
+            except: pass
+            pending_captchas.pop((oid, msg.id), None)
+        return result
 
     except Exception as e:
         print(f"⚠️ send_captcha: {e}")
         return None
 
 # ═══════════════════════════════════════════════════════════
+# حفظ/استرجاع إجابة الكابتشا المحفوظة
+# ═══════════════════════════════════════════════════════════
+def save_captcha_answer(link, answer):
+    try:
+        key = f"cap_{hash(link) % 1000000}"
+        db.set_setting(key, str(answer))
+    except: pass
+
+def get_captcha_answer(link):
+    try:
+        key = f"cap_{hash(link) % 1000000}"
+        v = db.get_setting(key)
+        return v
+    except: return None
+
+# ═══════════════════════════════════════════════════════════
 # 🖱 ضغط على الزر
 # ═══════════════════════════════════════════════════════════
 async def click_btn_by_text(user_client, msg, bot_username, target_text):
-    btns, kind = keyboard_buttons(msg)
-    if not btns: return False
-    for btn in btns:
-        btext = getattr(btn, "text", "") or ""
-        if target_text in btext or btext == target_text:
-            if kind == "reply":
+    if not msg.reply_markup: return False
+    for row in msg.reply_markup.inline_keyboard:
+        for btn in row:
+            if target_text in (btn.text or "") or (btn.text or "") == target_text:
                 try:
-                    await user_client.send_message(bot_username, btext.strip()); await asyncio.sleep(0.3); return True
-                except: return False
-            try:
-                await msg.click(btext); await asyncio.sleep(0.3); return True
-            except:
-                try:
-                    await user_client.request_callback_answer(bot_username, msg.id, getattr(btn, "callback_data", None))
-                    await asyncio.sleep(0.3); return True
-                except: pass
+                    await msg.click(btn.text); await asyncio.sleep(0.3); return True
+                except:
+                    try:
+                        await user_client.request_callback_answer(bot_username, msg.id, btn.callback_data)
+                        await asyncio.sleep(0.3); return True
+                    except: pass
     return False
 
 async def click_btn_obj(user_client, msg, bot_username, btn):
-    kind = keyboard_buttons(msg)[1]
-    if kind == "reply":
-        try:
-            await user_client.send_message(bot_username, (getattr(btn, "text", "") or "").strip())
-            await asyncio.sleep(0.3); return True
-        except: return False
     try:
-        await user_client.request_callback_answer(bot_username, msg.id, getattr(btn, "callback_data", None))
+        await user_client.request_callback_answer(bot_username, msg.id, btn.callback_data)
         await asyncio.sleep(0.3); return True
     except:
         try:
-            if getattr(btn, "text", None):
+            if btn.text:
                 await msg.click(btn.text); await asyncio.sleep(0.3); return True
         except: pass
     return False
@@ -954,7 +1230,7 @@ async def vote_manual_captcha_one(bot_client, user_client, channel, vote_link, n
             return False, f"❌ {name} - البوت ما رد", None
 
         text = target_msg.text or target_msg.caption or ""
-        buttons = keyboard_rows(target_msg)
+        buttons = target_msg.reply_markup.inline_keyboard if target_msg.reply_markup else []
 
         # 1) رياضيات
         result = solve_math_captcha(text)
@@ -963,14 +1239,15 @@ async def vote_manual_captcha_one(bot_client, user_client, channel, vote_link, n
                 await asyncio.sleep(0.5)
                 return True, f"✅ {name} - رياضيات", prev_answer
 
-        # 2) إيموجي بنص
-        target = extract_target_emoji(text)
-        if target:
-            btn = find_emoji_button(buttons, target)
-            if btn:
-                if await click_btn_obj(user_client, target_msg, bot_username, btn):
+        # 2) إيموجي (يدعم الإيموجي المميز premium)
+        tgt = cap_target(target_msg)
+        if tgt.get("doc") or tgt.get("alt"):
+            infos = [cap_button_info(b) for b in buttons]
+            idx, how = cap_pick(infos, tgt)
+            if idx is not None and 0 <= idx < len(buttons):
+                if await click_btn_obj(user_client, target_msg, bot_username, buttons[idx]):
                     await asyncio.sleep(0.5)
-                    return True, f"✅ {name} - إيموجي", prev_answer
+                    return True, f"✅ {name} - إيموجي ({how})", prev_answer
 
         # 3) رقم
         code = solve_captcha_numbers(text)
@@ -979,14 +1256,60 @@ async def vote_manual_captcha_one(bot_client, user_client, channel, vote_link, n
                 await asyncio.sleep(0.5)
                 return True, f"✅ {name} - رقم", prev_answer
 
-        # 4) ما عرف يحلها → تروح للمالكين، وأول جواب يختاره ينطبق على الباقي
-        ok, desc, saved = await rescue_captcha_with_owner(
-            bot_client, user_client, target_msg, bot_username,
-            name=name, cache_key=vote_link, reason="كابتشا غير واضحة"
-        )
-        if ok:
-            return True, desc, saved
-        return False, desc, None
+        # 4) كابتشا صورة — يرسل للمالك
+        if buttons:
+            # إذا فيه إجابة محفوظة — جربها أولاً
+            if prev_answer:
+                saved_btn = find_emoji_button(buttons, prev_answer)
+                if saved_btn:
+                    try:
+                        if await click_btn_obj(user_client, target_msg, bot_username, saved_btn):
+                            await asyncio.sleep(0.5)
+                            return True, f"✅ {name} - إيموجي محفوظ", prev_answer
+                    except: pass
+
+            # جمع الأزرار (بـ callback_data مختصر)
+            buttons_data = []
+            for row in buttons:
+                for btn in row:
+                    if btn.callback_data:
+                        buttons_data.append((btn.text or "?", btn.callback_data))
+
+            if not buttons_data:
+                return False, f"❌ {name} - بدون أزرار", None
+
+            # إرسال للمالك
+            ans = await send_captcha_to_owner(
+                bot_client, buttons_data,
+                caption=name, bot_username=bot_username,
+                user_client=user_client, target_msg=target_msg
+            )
+
+            if not ans:
+                return False, f"❌ {name} - ما اخترت", None
+
+            # ans = "capans_XXXXX"
+            chosen_cb = ans.replace("capans_", "") if ans.startswith("capans_") else ans
+
+            # اضغط الزر
+            for row in buttons:
+                for btn in row:
+                    if btn.callback_data == chosen_cb:
+                        try:
+                            await user_client.request_callback_answer(
+                                bot_username, target_msg.id, btn.callback_data
+                            )
+                            await asyncio.sleep(1)
+                            # استخرج الإيموجي للحفظ
+                            btn_emojis = extract_all_emojis(btn.text or "")
+                            saved = btn_emojis[0] if btn_emojis else (btn.text or "?")
+                            return True, f"✅ {name} - يدوي: {saved}", saved
+                        except Exception as e:
+                            return False, f"❌ {name} - {type(e).__name__}", None
+
+            return False, f"❌ {name} - فشل الضغط", None
+
+        return False, f"❌ {name} - كابتشا غير معروفة", None
 
     except Exception as e:
         return False, f"❌ {name} - {type(e).__name__}", None
@@ -1168,25 +1491,144 @@ async def mass_post_stories(am_obj, uid, accs, channel_link, msg=None):
     return successful, failed, time.time()-start, cancel_flags.get(uid, False)
 
 # ═══ نهاية الجزء 2 ═══
+# ═══════════════════════════════════════════════════════════
+# 📨 مكان وصول كود الدخول + ترجمة أخطاء تليجرام
+# ═══════════════════════════════════════════════════════════
+def code_where_text(kind):
+    k = str(kind or "").upper()
+    if "APP" in k:
+        return ("📲 الكود نزل **داخل تطبيق تليجرام** على هذا الرقم (محادثة اسمها Telegram / آيدي 777000) — مو SMS.\n"
+                "افتح تليجرام على هذا الرقم وشوف آخر محادثة، الكود هناك.")
+    if "FLASH" in k:
+        return "📞 الكود راح يوصلك **بمكالمة فلاش** (تطلع وتنغلق بسرعة) — خليك على الرقم."
+    if "CALL" in k:
+        return "📞 الكود راح يوصلك **بمكالمة صوتية** تقرأ الأرقام — خليك على الرقم."
+    if "MISSED" in k:
+        return "📞 الكود راح يوصلك **بمكالمة فايتة** — آخر أرقام الرقم اللي اتصل هو الكود."
+    if "EMAIL" in k:
+        return "📧 الكود راح يوصلك على **الإيميل** المرتبط بالحساب."
+    if "FRAGMENT" in k:
+        return "🧩 الكود راح يوصلك عبر **Fragment**."
+    if "SMS" in k:
+        return "💬 الكود راح يوصلك **رسالة SMS** على الرقم. إذا تأخر: جرب زر «📞 اتصال هاتفي»."
+    return "📨 انبعث الكود."
+
+def telegram_error_ar(err):
+    s = str(err)
+    u = s.upper()
+    if "FLOOD" in u or "TOO MANY" in u:
+        m = re.search(r"(\d+)", s)
+        w = m.group(1) if m else ""
+        return f"⏳ تليجرام طالب انتظار{' ' + w + ' ثانية' if w else ''} — طلبت الكود هواي مرات على نفس الرقم."
+    if "PHONE_NUMBER_BANNED" in u: return "🚫 هذا الرقم محظور من تليجرام."
+    if "PHONE_NUMBER_INVALID" in u: return "❌ الرقم غلط — اكتبه بالصيغة الدولية ويبدأ بـ +"
+    if "PHONE_NUMBER_UNOCCUPIED" in u: return "❌ ماكو حساب تليجرام بهذا الرقم."
+    if "API_ID_PUBLISHED_FLOOD" in u: return "⚠️ الـ api_id مستعمل من ناس هواي — يحتاج api_id خاص."
+    if "PHONE_CODE_INVALID" in u: return "❌ الكود غلط."
+    if "PHONE_CODE_EXPIRED" in u: return "⌛ صلاحية الكود خلصت — اضغط «🔄 إرسال مرة ثانية»."
+    if "PASSWORD_HASH_INVALID" in u: return "❌ باسورد التحقق بخطوتين غلط."
+    if "AUTH_KEY" in u: return "⚠️ مشكلة بالجلسة — جرب من جديد."
+    if "TIMEOUT" in u or "CONNECTION" in u: return "🌐 مشكلة نت — جرب مرة ثانية."
+    return f"❌ {s[:120]}"
+
+def code_menu():
+    return InlineKeyboardMarkup([
+        [KbBtn("🔄 إرسال الكود مرة ثانية", callback_data="resend_code", style="primary"),
+         KbBtn("📞 اتصال هاتفي", callback_data="call_code", style="success")],
+        [KbBtn("❌ إلغاء", callback_data="cancel_op", style="danger")],
+    ])
+
+def code_screen_text(phone, result):
+    return (f"📨 **انبعث الكود** إلى `{phone}`\n\n{result.get('where','')}\n\n"
+            "✍️ اكتب الكود هنا لما يوصل.\n"
+            "⚠️ إذا الرقم مفتوح بتليجرام على تليفون: الكود ينزل بمحادثة «Telegram» داخل التطبيق، مو SMS.")
+
+# ═══════════════════════════════════════════════════════════
+# 🔗 روابط القنوات الموجودة داخل أزرار الرسائل (URL)
+# ═══════════════════════════════════════════════════════════
+_SKIP_TG_PATHS = {"share", "addstickers", "addemoji", "addtheme", "proxy", "socks", "iv",
+                  "login", "setlanguage", "bg", "contact", "invoice", "giftcode",
+                  "auth", "confirm", "s", "c", "blog", "apps", "premium", "boost"}
+
+def chan_from_url(u):
+    """يرجع @username أو رابط دعوة (+hash / joinchat/hash) من رابط زر، أو None"""
+    if not u: return None
+    m = re.search(r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/([^\s?#]+)", str(u).strip(), re.I)
+    if not m: return None
+    path = m.group(1).strip("/")
+    if not path: return None
+    low = path.lower()
+    if low.startswith("joinchat/"):
+        rest = path.split("/", 1)[1]
+        return "joinchat/" + rest if rest else None
+    if low.startswith("+"): return path
+    segs = [s for s in path.split("/") if s]
+    if not segs: return None
+    if segs[0].lower() in _SKIP_TG_PATHS: return None
+    if len(segs) > 1: return None
+    nm = segs[0]
+    if nm.lower().endswith("bot"): return None
+    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", nm): return None
+    return "@" + nm
+
+def urls_in_markup(markup):
+    out = []
+    try:
+        for row in markup.inline_keyboard:
+            for b in row:
+                c = chan_from_url(getattr(b, "url", None))
+                if c and c not in out: out.append(c)
+    except Exception:
+        pass
+    return out
+
 # ═══ بداية الجزء 3 ═══
 
 class AM:
     def __init__(self): self.clients={}
-    async def send_code(self, phone):
+    async def send_code(self, phone, force_call=False):
+        c = None
         try:
-            phone=phone.strip().replace(" ","")
-            if not phone.startswith("+"): phone="+"+phone
-            c=Client(f"{SESSIONS}/p_{int(time.time())}", api_id=API_ID, api_hash=API_HASH, in_memory=False)
-            await c.connect(); s=await c.send_code(phone)
-            return {"ok":True, "client":c, "hash":s.phone_code_hash}
-        except Exception as e: return {"ok":False, "err":str(e)}
+            phone = phone.strip().replace(" ", "").replace("-", "")
+            if not phone.startswith("+"): phone = "+" + phone
+            c = Client(f"{SESSIONS}/p_{int(time.time()*1000)}", api_id=API_ID, api_hash=API_HASH, in_memory=False)
+            await c.connect()
+            if force_call:
+                r = await c.invoke(raw.functions.auth.SendCode(
+                    phone_number=phone, api_id=API_ID, api_hash=API_HASH,
+                    settings=raw.types.CodeSettings(allow_flashcall=True, current_number=True,
+                                                    allow_app_hash=True, allow_missed_call=True)))
+                s = types.SentCode._parse(r)
+            else:
+                s = await c.send_code(phone)
+            return {"ok": True, "client": c, "hash": s.phone_code_hash,
+                    "kind": str(s.type), "where": code_where_text(s.type),
+                    "timeout": s.timeout or 0}
+        except FloodWait as e:
+            try:
+                if c: await c.disconnect()
+            except Exception: pass
+            return {"ok": False, "err": f"⏳ انتظر {e.value} ثانية — طلبت الكود هواي مرات على نفس الرقم."}
+        except Exception as e:
+            try:
+                if c: await c.disconnect()
+            except Exception: pass
+            return {"ok": False, "err": telegram_error_ar(e)}
+
+    async def resend_code(self, c, phone, h):
+        try:
+            s = await c.resend_code(phone, h)
+            return {"ok": True, "hash": s.phone_code_hash, "where": code_where_text(s.type)}
+        except FloodWait as e: return {"ok": False, "err": f"⏳ انتظر {e.value} ثانية."}
+        except Exception as e: return {"ok": False, "err": telegram_error_ar(e)}
+
     async def sign_in(self, c, phone, h, code):
         try:
             u=await c.sign_in(phone, h, code); ses=await c.export_session_string()
             db.add_acc(phone, u.username, u.first_name, u.id, enc(ses)); self.clients[u.id]=c
             return {"ok":True, "name":u.first_name}
         except SessionPasswordNeeded: return {"ok":False, "need_pass":True, "client":c}
-        except Exception as e: return {"ok":False, "err":str(e)}
+        except Exception as e: return {"ok":False, "err": telegram_error_ar(e)}
     async def check_pass(self, c, pw):
         try:
             u=await c.check_password(pw); ses=await c.export_session_string()
@@ -1282,38 +1724,283 @@ class AM:
             return False, "الحساب محذوف أو معطل", None
         except Exception as e:
             return False, str(e), None
+    # ── استيراد جلسات من ملفات ──
+    async def _open_sess_client(self, base, api_id, api_hash, pw=""):
+        """يفتح الجلسة، ولو الحساب عليه تحقق بخطوتين يطبّق الباسورد على طول"""
+        c = None
+        try:
+            c = Client(base, api_id=api_id, api_hash=api_hash, no_updates=True)
+            await asyncio.wait_for(c.start(), timeout=45)
+            return c, None
+        except SessionPasswordNeeded:
+            if pw:
+                try:
+                    await asyncio.wait_for(c.check_password(pw), timeout=30)
+                    return c, None
+                except Exception as e:
+                    try: await c.stop()
+                    except: pass
+                    return None, e
+            try: await c.stop()
+            except: pass
+            return None, "pw_needed"
+        except Exception as e:
+            try:
+                if c: await c.stop()
+            except: pass
+            return None, e
+
+    async def _import_one_session(self, path, meta=None):
+        meta = meta if isinstance(meta, dict) else {"pw": str(meta or "")}
+        info = session_file_info(path)
+        if not info:
+            return ("fail", os.path.basename(path), None, "ملف مش جلسة صالحة")
+        pw = str(meta.get("pw") or "")
+        base = os.path.join(TEMP, f"cv_{int(time.time())}_{random.randint(10000, 99999)}")
+        c = None
+        keep = False
+        try:
+            if info["kind"] == "telethon":
+                build_pyrogram_session(base + ".session", info["dc_id"], info["auth_key"], API_ID)
+            else:
+                shutil.copyfile(path, base + ".session")
+                try:
+                    _c = sqlite3.connect(base + ".session")
+                    _c.execute("UPDATE sessions SET api_id=?", (API_ID,))
+                    _c.commit(); _c.close()
+                except: pass
+            # جرّب api البوت الأول، ولو الجلسة متعملة بـ app تاني جرّب بتاعها
+            tries = [(API_ID, API_HASH)]
+            try:
+                _aid = int(meta.get("api_id") or 0)
+            except Exception:
+                _aid = 0
+            _ah = str(meta.get("api_hash") or "")
+            if _aid and _ah and (_aid, _ah) != (API_ID, API_HASH):
+                tries.append((_aid, _ah))
+            err = None
+            for tid, thash in tries:
+                c, err = await self._open_sess_client(base, tid, thash, pw)
+                if c:
+                    break
+                if not isinstance(err, Exception):
+                    break
+                if type(err).__name__ not in ("AuthKeyUnregistered", "AuthKeyInvalid",
+                                              "AuthKeyDuplicated", "ApiIdInvalid", "ApiIdPublishedFlood"):
+                    break
+            if not c:
+                if err == "pw_needed":
+                    return ("fail", os.path.basename(path), None,
+                            "الحساب عليه تحقق بخطوتين — ابعت مع الجلسة ملف JSON فيه الباسورد (twoFA)")
+                if err is None:
+                    err = RuntimeError("start_failed")
+                if isinstance(err, Exception):
+                    raise err
+                raise RuntimeError(str(err))
+            me = await asyncio.wait_for(c.get_me(), timeout=45)
+            if not me: raise RuntimeError("no_me")
+            uid_acc = me.id
+            if db.get_by_uid(uid_acc):
+                try: await c.stop()
+                except: pass
+                return ("dup", me.first_name or str(uid_acc), uid_acc, "موجود مسبقاً")
+            await c.storage.user_id(uid_acc)
+            await c.storage.is_bot(bool(getattr(me, "is_bot", False)))
+            ss = await c.export_session_string()
+            db.add_acc(getattr(me, "phone_number", "") or "", getattr(me, "username", "") or "",
+                       getattr(me, "first_name", "") or "حساب", uid_acc, enc(ss), pw)
+            # بنسيب الحساب شغال بدل ما نقفله ونعيد الاتصال (أسرع بكتير في الرشق)
+            self.clients[uid_acc] = c
+            keep = True
+            return ("ok", getattr(me, "first_name", "") or str(uid_acc), uid_acc, "")
+        except Exception as e:
+            try:
+                if c: await c.stop()
+            except: pass
+            nm = type(e).__name__
+            friendly = {
+                "UserDeactivated": "حساب محذوف",
+                "AuthKeyUnregistered": "جلسة منتهية أو معمولة بـ app تاني",
+                "SessionRevoked": "جلسة ملغاة",
+                "SessionExpired": "جلسة منتهية",
+                "AuthKeyDuplicated": "الجلسة شغالة في مكان تاني",
+                "PhoneNumberBanned": "رقم محظور",
+                "TimeoutError": "انتهى الوقت",
+                "ConnectionError": "مفيش اتصال بتليجرام",
+                "RuntimeError": "مفيش رد من تليجرام",
+                "SessionPasswordNeeded": "محتاج باسورد التحقق بخطوتين — ابعته في ملف JSON مع الجلسة",
+                "PasswordHashInvalid": "باسورد التحقق بخطوتين غلط",
+                "AuthKeyInvalid": "الجلسة بايظة أو مش من نفس الـ API",
+                "FileNotFoundError": "ملف الجلسة اتشال قبل ما يتقري — ابعته تاني",
+                "OSError": "مشكلة في قراءة/كتابة ملف الجلسة",
+                "ValueError": "ملف الجلسة مش صالح",
+            }.get(nm, nm)
+            return ("fail", os.path.basename(path), None, friendly)
+        finally:
+            if not keep:
+                for f in glob.glob(base + "*"):
+                    try: os.remove(f)
+                    except: pass
+
+    async def _save_doc(self, message, folder, safe):
+        """ينزّل الملف: مسار مباشر الأول، ولو فشل ينزّله في الذاكرة ويكتبه بنفسه."""
+        dest = os.path.join(folder, safe)
+        why = ""
+        try:
+            os.makedirs(folder, exist_ok=True)
+            got = await message.download(file_name=dest)
+            if got and os.path.exists(got) and os.path.getsize(got) > 0:
+                return got, ""
+            why = "ملف فاضي"
+        except Exception as e:
+            why = type(e).__name__
+        try:
+            buf = await message.download(in_memory=True)
+            if buf:
+                data = buf.getvalue() if hasattr(buf, "getvalue") else buf.read()
+                if data:
+                    os.makedirs(folder, exist_ok=True)
+                    with open(dest, "wb") as fh:
+                        fh.write(data)
+                    if os.path.getsize(dest) > 0:
+                        return dest, ""
+        except Exception as e:
+            why = (why + "/" if why else "") + type(e).__name__
+        return None, why or "فاضي"
+
+    async def import_session_files(self, message):
+        stamp = int(time.time())
+        try:
+            os.makedirs(TEMP, exist_ok=True)
+        except Exception:
+            pass
+        folder = tempfile.mkdtemp(prefix=f"sess_{stamp}_", dir=TEMP)
+        res = {"ok": [], "dup": 0, "fail": [], "new": []}
+        stage = "البدء"
+        try:
+            doc = message.document
+            name = getattr(doc, "file_name", None) or f"file_{stamp}.session"
+            safe = re.sub(r"[^\w\.\+\-]", "_", name)[-80:]
+            if not safe or safe.startswith("."):
+                safe = f"file_{stamp}.session"
+            _fsz = int(getattr(doc, "file_size", 0) or 0)
+            if _fsz > 20 * 1024 * 1024:
+                res["fail"].append((name, f"حجمه {_fsz/1048576:.1f} ميجا — تلجرام بيمنع البوت ينزّل أكتر من 20 ميجا، قسّمه جزئين وابعتهم ورا بعض"))
+                return res
+            stage = "تحميل الملف"
+            saved, why_dl = await self._save_doc(message, folder, safe)
+            if not saved or not os.path.exists(saved):
+                res["fail"].append((name, f"تعذر تحميل الملف من تلجرام ({why_dl or 'مش موجود'}) — ابعته تاني"))
+                return res
+            low_name = saved.lower()
+            stage = "فك الملف"
+            kind = detect_archive(saved)
+            is_arch = kind in ("zip", "rar", "7z", "tar", "gzip", "bzip2", "xz")
+            if is_arch or not low_name.endswith(".session"):
+                if low_name.endswith((".json", ".txt", ".csv")) and not is_arch:
+                    res["fail"].append((name, "ده ملف بيانات (JSON/TXT) مش أرشيف جلسات — ابعته مع ملف .session"))
+                    return res
+                ok_arc, why = extract_archive(saved, folder)
+                if not ok_arc:
+                    res["fail"].append((name, why))
+                    return res
+                # فك أي أرشيف جوّه أرشيف
+                for _round in range(2):
+                    inner = []
+                    for rd, _, fsx in os.walk(folder):
+                        for f in fsx:
+                            if f.lower().endswith(ARCHIVE_EXTS):
+                                fp = os.path.join(rd, f)
+                                try:
+                                    if os.path.getsize(fp) > 800:
+                                        inner.append(fp)
+                                except Exception:
+                                    pass
+                    if not inner:
+                        break
+                    for ip in inner:
+                        try:
+                            extract_archive(ip, os.path.dirname(ip))
+                            os.remove(ip)
+                        except Exception:
+                            pass
+            paths = []
+            metas = []
+            stage = "قراءة الجلسات"
+            for root_dir, _, fs in os.walk(folder):
+                for f in fs:
+                    p = os.path.join(root_dir, f)
+                    if f.lower().endswith(".session"):
+                        paths.append(p)
+                    elif f.lower().endswith((".json", ".txt")):
+                        _mj = session_meta_from_json(p)
+                        if _mj:
+                            metas.append(_mj)
+            lookup = {}
+            for _mj in metas:
+                for _k in _mj["keys"]:
+                    lookup[_k] = _mj
+                    _d = re.sub(r"\D", "", _k)
+                    if _d:
+                        lookup.setdefault(_d, _mj)
+
+            def meta_for(fp):
+                n = _norm_skey(fp)
+                if n in lookup:
+                    return lookup[n]
+                d = re.sub(r"\D", "", n)
+                if d and d in lookup:
+                    return lookup[d]
+                if len(metas) == 1:
+                    return metas[0]
+                return {}
+            paths = sorted(set(paths))[:150]
+            if not paths:
+                if any(f.lower().endswith((".key_datas", "key_datas")) for _, _, fsx in os.walk(folder) for f in fsx)                         or any("tdata" in d.lower() for d, _, _ in os.walk(folder)):
+                    res["fail"].append((name, "ده مجلد tdata بتاع تيليجرام ديسكتوب مش جلسات — اعمله تصدير .session"))
+                else:
+                    res["fail"].append((name, "الملف اتفك بس مفيش جوه ولا ملف .session"))
+                return res
+            stage = "تشغيل الجلسات"
+            sem = asyncio.Semaphore(5)
+            cap = _import_cap()
+            async def one(p):
+                async with sem:
+                    async with cap:
+                        return await self._import_one_session(p, meta_for(p))
+            results = await asyncio.gather(*(one(p) for p in paths))
+            for st, label, uid_acc, reason in results:
+                if st == "ok":
+                    res["ok"].append(label); res["new"].append(uid_acc)
+                elif st == "dup":
+                    res["dup"] += 1
+                else:
+                    res["fail"].append((label, reason))
+            return res
+        except Exception as e:
+            res["fail"].append(("استيراد", f"خطأ في {stage}: {type(e).__name__} — ابعته تاني"))
+            return res
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     async def join_ch(self, client, channel):
         try: await client.join_chat(channel.strip() if channel.startswith("@") else "@"+channel.strip()); return True
         except UserAlreadyParticipant: return True
         except FloodWait as e: await asyncio.sleep(0.3); return await self.join_ch(client, channel)
         except: return False
     async def click_button_by_text(self, client, msg, bot_username, target_text):
-        btns, kind = keyboard_buttons(msg)
-        if not btns: return False
-        target_text = str(target_text or "")
-        target_clean = _clean_txt(target_text)
-        for btn in btns:
-            btext = getattr(btn, "text", "") or ""
-            if not isinstance(btext, str): btext = str(btext)
-            if (target_text and target_text in btext) or (target_clean and _clean_txt(btext) == target_clean):
-                if kind == "reply":
-                    try:
-                        await client.send_message(bot_username, btext.strip())
-                        await asyncio.sleep(0.3); return True
-                    except Exception:
-                        return False
-                try:
-                    await msg.click(btext); await asyncio.sleep(0.3); return True
-                except Exception:
-                    try:
-                        await client.request_callback_answer(bot_username, msg.id, getattr(btn, "callback_data", None))
-                        await asyncio.sleep(0.3); return True
-                    except Exception:
-                        pass
+        if not msg.reply_markup: return False
+        for row in msg.reply_markup.inline_keyboard:
+            for btn in row:
+                if target_text in (btn.text or "") or (btn.text or "") == target_text:
+                    try: await msg.click(btn.text); await asyncio.sleep(0.3); return True
+                    except:
+                        try: await client.request_callback_answer(bot_username, msg.id, btn.callback_data); await asyncio.sleep(0.3); return True
+                        except: pass
         return False
     async def click_button_obj(self, client, msg, bot_username, btn):
         try:
-            await client.request_callback_answer(bot_username, msg.id, getattr(btn, "callback_data", None))
+            await client.request_callback_answer(bot_username, msg.id, btn.callback_data)
             await asyncio.sleep(0.3); return True
         except:
             try:
@@ -1321,37 +2008,108 @@ class AM:
                     await msg.click(btn.text); await asyncio.sleep(0.3); return True
             except: pass
         return False
-    async def solve_captcha_buttons(self, client, bot_username, name="", cache_key=None):
+    async def solve_captcha_buttons(self, client, bot_username, name=""):
         try:
-            await asyncio.sleep(0.5)
-            last_cap = None
+            await asyncio.sleep(0.6)
+            msgs = []
             async for msg in client.get_chat_history(bot_username, limit=12):
-                if not msg.text and not msg.caption: continue
-                text = msg.text or msg.caption or ""
-                btns, kb_kind = keyboard_buttons(msg)
-                if btns and last_cap is None: last_cap = msg
-                result = solve_math_captcha(text)
-                if result is not None:
-                    if await self.click_button_by_text(client, msg, bot_username, str(result)): return True, f"✅ {name} - رياضيات: {result}"
-                target_emoji = extract_emoji_from_captcha(text)
-                if target_emoji:
-                    if await self.click_button_by_text(client, msg, bot_username, target_emoji): return True, f"✅ {name} - إيموجي: {target_emoji}"
-                if btns and (is_emoji_captcha_text(text) or custom_emoji_parts(msg)):
-                    ok, desc = await self.solve_emoji_captcha_precise(client, bot_username, msg, name)
-                    if ok: return True, desc
-                code = solve_captcha_numbers(text)
-                if code:
-                    if await self.click_button_by_text(client, msg, bot_username, code): return True, f"✅ {name} - رقم: {code}"
-            # ما عرف يحلها → تروح للمالكين
-            if last_cap is not None:
-                ok, desc, _saved = await rescue_captcha_with_owner(
-                    bot_client(), client, last_cap, bot_username,
-                    name=name, cache_key=cache_key or bot_username,
-                    reason="ما عرفت أحلها تلقائياً"
-                )
-                return ok, desc
+                if msg.text or msg.caption: msgs.append(msg)
+            for msg in msgs:
+                if await self._try_solve_msg(client, bot_username, msg, name):
+                    return True, f"✅ {name} - تم تجاوز التحقق"
             return True, f"✅ {name} - بدون كابتشا"
         except Exception as e: return False, f"❌ {name} - {str(e)}"
+
+    async def _try_solve_msg(self, client, bot_username, msg, name=""):
+        """يحاول يحل أي نوع تحقق برسالة واحدة. يرجع True إذا ضغط زر"""
+        text = (msg.text or msg.caption or "").strip()
+        markup = getattr(msg, "reply_markup", None)
+        if not text or not markup: return False
+        try:
+            buttons = [b for row in markup.inline_keyboard for b in row]
+        except Exception:
+            return False
+        cb_btns = [b for b in buttons if getattr(b, "callback_data", None)]
+        if not cb_btns: return False
+        low = text.lower()
+
+        # 1) زر تحقق جاهز ("لست روبوت" / تأكيد / متابعة / verify)
+        ready_kw = ["لست روبوت", "لست روبوتاً", "ما انا روبوت", "تأكيد", "تحقق", "التحقق",
+                    "متابعة", "اضغط للتحقق", "verify", "confirm", "continue", "i'm not a robot",
+                    "start", "ابدأ", "اضغط هنا"]
+        for b in cb_btns:
+            bt = (b.text or "").strip()
+            btl = bt.lower()
+            for kw in ready_kw:
+                if kw in bt or kw in btl:
+                    if await self.click_button_obj(client, msg, bot_username, b): return True
+
+        # 2) رياضيات
+        result = solve_math_captcha(text)
+        if result is not None:
+            for b in cb_btns:
+                if str(result) in (b.text or ""):
+                    if await self.click_button_obj(client, msg, bot_username, b): return True
+
+        # 3) إيموجي مطلوب — يدعم الإيموجي المميز (premium / custom emoji)
+        tgt = cap_target(msg)
+        target = tgt.get("alt") or extract_target_emoji(text) or extract_emoji_from_captcha(text)
+        if tgt.get("doc") or target:
+            matches = []
+            if target:
+                want = normalize_emoji(target)
+                for b in cb_btns:
+                    bt = normalize_emoji(b.text or "")
+                    if want and (want == bt or want in bt):
+                        matches.append(b)
+                    elif want and any(normalize_emoji(e) == want for e in extract_all_emojis(b.text or "")):
+                        matches.append(b)
+            if len(matches) == 1:
+                if await self.click_button_obj(client, msg, bot_username, matches[0]): return True
+            else:
+                ok, _lbl = await self._premium_solve(client, bot_username, msg, name)
+                if ok: return True
+
+        # 4) كلمة بين علامات تنصيص أو «» أو "" موجودة بالرسالة وبنفس الوقت زر
+        for m in re.findall(r"[«\"\']([^\"»\']{2,20})[»\"\']", text):
+            w = m.strip()
+            for b in cb_btns:
+                if w and w == (b.text or "").strip():
+                    if await self.click_button_obj(client, msg, bot_username, b): return True
+
+        # 5) رقم كابتشا
+        code = solve_captcha_numbers(text)
+        if code:
+            for b in cb_btns:
+                if code in (b.text or ""):
+                    if await self.click_button_obj(client, msg, bot_username, b): return True
+
+        # 6) آخر حل: زر واحد بس + الرسالة تقول اضغط
+        if len(cb_btns) == 1 and any(k in low for k in ["اضغط", "تحقق", "كابتشا", "captcha", "verify"]):
+            if await self.click_button_obj(client, msg, bot_username, cb_btns[0]): return True
+        return False
+
+    async def auto_join_from_bot(self, client, bot_username, name=""):
+        """يشوف أزرار آخر رسائل البوت: إذا بيها رابط قناة → ينضم تلقائي، ويرجع عدد القنوات"""
+        joined = 0
+        try:
+            msgs = []
+            async for msg in client.get_chat_history(bot_username, limit=6):
+                if getattr(msg, "reply_markup", None): msgs.append(msg)
+            for msg in msgs:
+                for target in urls_in_markup(msg.reply_markup):
+                    try:
+                        await client.join_chat(target)
+                        joined += 1; await asyncio.sleep(0.7)
+                    except UserAlreadyParticipant:
+                        joined += 1
+                    except FloodWait as e:
+                        await asyncio.sleep(min(getattr(e, "value", 2), 5))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return joined
     async def do_ref_with_captcha(self, client, bot_link, channels, name=""):
         try:
             if channels:
@@ -1360,9 +2118,17 @@ class AM:
             if "?" in link:
                 bot_username, param = link.split("?",1); bot_username = bot_username.strip(); start_param = param.replace("start=","").strip()
             else: bot_username = link.strip(); start_param = ""
-            await client.send_message(bot_username, f"/start {start_param}" if start_param else "/start")
-            await asyncio.sleep(0.5)
-            return await self.solve_captcha_buttons(client, bot_username, name, cache_key=bot_link)
+            start_text = f"/start {start_param}" if start_param else "/start"
+            await client.send_message(bot_username, start_text)
+            await asyncio.sleep(0.9)
+            joined = await self.auto_join_from_bot(client, bot_username, name)
+            if joined:
+                await asyncio.sleep(0.4)
+                try: await client.send_message(bot_username, start_text)
+                except Exception: pass
+                await asyncio.sleep(0.9)
+                await self.auto_join_from_bot(client, bot_username, name)
+            return await self.solve_captcha_buttons(client, bot_username, name)
         except Exception as e: return False, f"❌ {name} - {str(e)}"
     async def mass_ref_with_captcha(self, uid, accs, link, channels, msg=None):
         async def func(c, name): return await self.do_ref_with_captcha(c, link, channels, name)
@@ -1376,7 +2142,11 @@ class AM:
             bot_username = bot_username.strip(); start_param = param.replace("start=", "").strip()
             send_time = time.time()
             await client.send_message(bot_username, f"/start {start_param}")
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(0.9)
+            if await self.auto_join_from_bot(client, bot_username, name):
+                try: await client.send_message(bot_username, f"/start {start_param}")
+                except Exception: pass
+                await asyncio.sleep(1.0)
             target_msg = None
             async for msg in client.get_chat_history(bot_username, limit=10):
                 if msg.date and msg.date.timestamp() < send_time - 5: continue
@@ -1385,165 +2155,127 @@ class AM:
                     target_msg = msg; break
             if not target_msg: return True, f"✅ {name} - بدون كابتشا"
             text = target_msg.text or target_msg.caption or ""
-            buttons, kb_kind = keyboard_buttons(target_msg)
+            buttons = target_msg.reply_markup.inline_keyboard
             result = solve_math_captcha(text)
             if result is not None:
                 if await self.click_button_by_text(client, target_msg, bot_username, str(result)):
                     await asyncio.sleep(0.5); return True, f"✅ {name} - رياضيات: {result}"
-            if buttons and (is_emoji_captcha_text(text) or custom_emoji_parts(target_msg)):
-                ok, desc = await self.solve_emoji_captcha_precise(client, bot_username, target_msg, name)
-                if ok: return True, desc
-                # ما عرف → تروح للمالكين
-                ok2, desc2, _saved = await rescue_captcha_with_owner(
-                    bot_client(), client, target_msg, bot_username,
-                    name=name, cache_key=vote_link, reason=desc
-                )
-                return ok2, desc2
-            target = extract_target_emoji(text)
-            if target:
-                btn = find_emoji_button(buttons, target)
-                if btn:
-                    if await self.click_button_obj(client, target_msg, bot_username, btn):
-                        await asyncio.sleep(0.5); return True, f"✅ {name} - إيموجي: {target}"
+            tgt = cap_target(target_msg)
+            target = tgt.get("alt") or extract_target_emoji(text)
+            if tgt.get("doc") or target:
+                ok_e, lbl_e = await self._premium_solve(client, bot_username, target_msg, name)
+                if ok_e:
+                    await asyncio.sleep(0.5); return True, lbl_e
+            if await self._try_solve_msg(client, bot_username, target_msg, name):
+                await asyncio.sleep(0.5); return True, f"✅ {name} - تحقق"
+            if is_emoji_captcha_text(text) and buttons:
+                return await self._premium_emoji_trial(client, target_msg, bot_username, name)
             code = solve_captcha_numbers(text)
             if code:
                 if await self.click_button_by_text(client, target_msg, bot_username, code):
                     await asyncio.sleep(0.5); return True, f"✅ {name} - رقم: {code}"
-            if buttons:
-                ok, desc, _saved = await rescue_captcha_with_owner(
-                    bot_client(), client, target_msg, bot_username,
-                    name=name, cache_key=vote_link, reason="نوع الكابتشا غير معروف"
-                )
-                return ok, desc
             return True, f"✅ {name} - بدون كابتشا"
         except Exception as e:
             return False, f"❌ {name} - {str(e)}"
-    async def _latest_bot_message(self, client, bot_username, after_id=None):
-        """أحدث رسالة من البوت (أو أول رسالة أحدث من after_id)"""
+    # ───────── محرك كابتشا الإيموجي المميز (premium emoji) ─────────
+    async def _cap_after_click(self, client, bot_username, msg):
+        """نتيجة الضغط: ok / retry / unknown (+ الرسالة الجديدة)"""
+        await asyncio.sleep(0.9)
+        ok_words = ("✅", "تم التحقق", "تم الاشتراك", "تم الانضمام", "بنجاح", "أهلاً", "اهلا وسهلا", "مرحبا", "نجاح")
+        bad_words = ("❌", "خطأ", "خطا", "غلط", "حاول مرة", "حاول مره", "انتهت المحاولات")
         try:
-            async for m in client.get_chat_history(bot_username, limit=8):
-                if after_id is not None and m.id <= after_id:
-                    break
-                if (getattr(m, "text", None) or getattr(m, "caption", None)):
-                    return m
-        except Exception:
-            pass
-        return None
-
-    async def _resolve_premium_targets(self, client, msg):
-        """يحوّل إيموجي البريميوم إلى رمز قابل للمطابقة: البديل النصي + الإيموجي الحقيقي"""
-        targets = []
-        for seg, _off, cid in custom_emoji_parts(msg):
-            emo = None
-            if cid:
-                if cid in _CUSTOM_EMOJI_CACHE:
-                    emo = _CUSTOM_EMOJI_CACHE[cid]
-                else:
-                    try:
-                        st = await client.get_custom_emoji_stickers([cid])
-                        emo = getattr(st[0], "emoji", None) if st else None
-                    except Exception:
-                        emo = None
-                    _CUSTOM_EMOJI_CACHE[cid] = emo
-            targets.append({"raw": seg or "", "emoji": emo})
-        if not targets:
-            t = extract_target_emoji((getattr(msg, "text", None) or getattr(msg, "caption", None) or ""))
-            if t: targets.append({"raw": t, "emoji": None})
-        return targets
-
-    async def tap_keyboard_button(self, client, msg, bot_username, btn, kind):
-        """زر inline أو reply — الضغط الفعلي"""
-        try:
-            if kind == "reply":
-                txt = (getattr(btn, "text", "") or "").strip()
-                if not txt: return False
-                await client.send_message(bot_username, txt)
-                return True
-            cb = getattr(btn, "callback_data", None)
-            if cb is not None:
-                await client.request_callback_answer(bot_username, msg.id, cb)
-                return True
-            txt = (getattr(btn, "text", "") or "").strip()
-            if txt:
-                await msg.click(txt)
-                return True
-        except FloodWait as e:
-            try: await asyncio.sleep(min(int(getattr(e, "value", 3) or 3), 10))
-            except Exception: await asyncio.sleep(3)
-            return False
-        except Exception:
-            return False
-        return False
-
-    async def solve_emoji_captcha_precise(self, client, bot_username, start_msg=None, name="", max_clicks=3):
-        """حل كابتشا الإيموجي بالقراءة والمطابقة الفعلية.
-        البوت يعطي 3 محاولات فقط، لذلك ما نضغط أي زر إلا إذا كان مطابق للرمز المطلوب."""
-        clicks = 0
-        attempted = set()
-        cur = start_msg
-        try:
-            while clicks < max_clicks:
-                if cur is None:
-                    cur = await self._latest_bot_message(client, bot_username)
-                if cur is None:
-                    return True, f"✅ {name} - لا كابتشا"
-                text = (getattr(cur, "text", None) or getattr(cur, "caption", None) or "")
-                buttons, kind = keyboard_buttons(cur)
-                if not buttons:
-                    return True, f"✅ {name} - تم التحقق"
-                if not is_emoji_captcha_text(text) and not custom_emoji_parts(cur):
-                    return True, f"✅ {name} - تم التحقق"
-                targets = await self._resolve_premium_targets(client, cur)
-                if not targets:
-                    return False, f"⚠️ {name} - ما كدرت أقرأ الرمز (ما خمّنت)"
-                ranked = rank_captcha_buttons(buttons, targets)
-                if not ranked:
-                    return False, f"⚠️ {name} - ما أكو أزرار"
-                pick = None
-                for cand in ranked:
-                    if cand["text"] in attempted: continue
-                    if cand["score"] >= 60:
-                        pick = cand; break
-                if pick is None:
-                    return False, f"⚠️ {name} - الرمز غير واضح (ما خمّنت)"
-                attempted.add(pick["text"])
-                ok = await self.tap_keyboard_button(client, cur, bot_username, pick["btn"], kind)
-                clicks += 1
-                if not ok:
-                    continue
-                await asyncio.sleep(1.0)
-                why = pick["why"]
+            new_txt = ""
+            fresh = None
+            try:
+                fresh = await client.get_messages(bot_username, msg.id)
+            except Exception:
                 fresh = None
-                try:
-                    fresh = await client.get_messages(bot_username, cur.id)
-                except Exception:
-                    fresh = None
-                if fresh is not None:
-                    ftext = (getattr(fresh, "text", None) or getattr(fresh, "caption", None) or "")
-                    if not keyboard_buttons(fresh)[0]:
-                        return True, f"✅ {name} - تم التحقق ({why})"
-                    if not is_emoji_captcha_text(ftext) and not custom_emoji_parts(fresh):
-                        return True, f"✅ {name} - تم التحقق ({why})"
-                    if is_emoji_captcha_text(ftext) and fresh.id == cur.id:
-                        cur = fresh; continue
-                nxt = await self._latest_bot_message(client, bot_username, after_id=cur.id)
-                if nxt is None:
-                    return True, f"✅ {name} - تم التحقق ({why})"
-                ntext = (getattr(nxt, "text", None) or getattr(nxt, "caption", None) or "")
-                if not is_emoji_captcha_text(ntext) and not custom_emoji_parts(nxt):
-                    return True, f"✅ {name} - تم التحقق ({why})"
-                cur = nxt
-            return False, f"❌ {name} - فشل التحقق بعد {clicks} محاولات"
-        except FloodWait as e:
-            try: await asyncio.sleep(min(int(getattr(e, "value", 5) or 5), 15))
-            except Exception: pass
-            return False, f"❌ {name} - انتظار من تليجرام"
+            if fresh is not None:
+                new_txt = _plain(getattr(fresh, "text", "") or getattr(fresh, "caption", ""))
+            old_txt = _plain(msg.text or msg.caption)
+            if new_txt and new_txt != old_txt:
+                if any(w in new_txt for w in ok_words) and not any(w in new_txt for w in bad_words):
+                    return "ok", fresh
+                if any(w in new_txt for w in bad_words):
+                    return "retry", fresh
+            try:
+                latest = []
+                async for nm in client.get_chat_history(bot_username, limit=4):
+                    latest.append(nm)
+            except Exception:
+                latest = []
+            for nm in latest:
+                if nm.id == msg.id:
+                    continue
+                t = _plain(nm.text or nm.caption)
+                if any(w in t for w in bad_words):
+                    return "retry", nm
+                if getattr(nm, "reply_markup", None) and is_emoji_captcha_text(t):
+                    return "retry", nm
+                if any(w in t for w in ok_words) and not is_emoji_captcha_text(t):
+                    return "ok", nm
+            return "unknown", None
+        except Exception:
+            return "unknown", None
+
+    async def _premium_solve(self, client, bot_username, msg, name="", _depth=0):
+        """يطابق معرّف الإيموجي المميز (doc id) → الكاش → التعلّم التلقائي"""
+        try:
+            markup = getattr(msg, "reply_markup", None)
+            if not markup:
+                return False, f"❌ {name} - بدون أزرار"
+            btns = [b for row in markup.inline_keyboard for b in row if getattr(b, "callback_data", None)]
+            if not btns:
+                return False, f"❌ {name} - بدون أزرار"
+            infos = [cap_button_info(b) for b in btns]
+            sig = cap_sig(btns)
+            tgt = cap_target(msg)
+            doc = tgt.get("doc")
+            if _depth == 0:
+                cap_log(f"{bot_username} | doc={doc} alt={tgt.get('alt')!r} n={len(btns)} "
+                        f"texts={[i[1] for i in infos]} data={[i[2][:40] for i in infos]}")
+            idx, how = cap_pick(infos, tgt)
+            if idx is None:
+                ci = cap_cache_get(bot_username, sig, doc)
+                if ci is not None and 0 <= ci < len(btns):
+                    idx, how = ci, "cache"
+            if idx is not None and 0 <= idx < len(btns):
+                if await self.click_button_obj(client, msg, bot_username, btns[idx]):
+                    st, nm = await self._cap_after_click(client, bot_username, msg)
+                    if st == "retry":
+                        cap_neg_add(bot_username, sig, doc, idx)
+                        cap_log(f"{bot_username} REJECT {how} idx={idx} doc={doc}")
+                    else:
+                        cap_cache_set(bot_username, sig, doc, idx)
+                        return True, f"✅ {name} - إيموجي ({how})"
+            if _depth >= 2:
+                return False, f"❌ {name} - إيموجي: ما تعرّفت عليه (doc {doc})"
+            tried = cap_neg_get(bot_username, sig, doc)
+            cands = [i for i in range(len(btns)) if i not in tried]
+            for i in cands[:3]:
+                if not await self.click_button_obj(client, msg, bot_username, btns[i]):
+                    continue
+                st, nm = await self._cap_after_click(client, bot_username, msg)
+                if st == "ok":
+                    cap_cache_set(bot_username, sig, doc, i)
+                    cap_log(f"{bot_username} LEARN doc={doc} -> idx={i}")
+                    return True, f"✅ {name} - إيموجي (تعلّم)"
+                if st == "unknown":
+                    cap_cache_set(bot_username, sig, doc, i)
+                    return True, f"✅ {name} - إيموجي"
+                cap_neg_add(bot_username, sig, doc, i)
+                cap_log(f"{bot_username} WRONG doc={doc} idx={i}")
+                if nm is not None and getattr(nm, "reply_markup", None) and is_emoji_captcha_text(_plain(nm.text or nm.caption)):
+                    return await self._premium_solve(client, bot_username, nm, name, _depth + 1)
+            return False, f"❌ {name} - إيموجي: ما تعرّفت عليه (doc {doc})"
         except Exception as e:
             return False, f"❌ {name} - {str(e)}"
 
     async def _premium_emoji_trial(self, client, target_msg, bot_username, name=""):
-        # متوافق مع الاستدعاءات القديمة — صار يستخدم الحل الدقيق بدل التخمين
-        return await self.solve_emoji_captcha_precise(client, bot_username, target_msg, name)
+        ok, label = await self._premium_solve(client, bot_username, target_msg, name)
+        if ok:
+            return True, label or f"✅ {name} - إيموجي"
+        return False, label or f"❌ {name} - فشل الإيموجي"
     async def mass_vote_captcha_turbo(self, uid, accs, channel, vote_link, required_votes, msg=None, mode="seconds", seconds=5):
         successful = 0; failed = 0
         cancel_flags[uid] = False; start = time.time()
@@ -1682,9 +2414,9 @@ class AM:
                 url = getattr(ent, 'url', None)
                 if url and "t.me/" in url: here_url = url; break
             if not here_url and msg.reply_markup:
-                for row in keyboard_rows(msg):
+                for row in msg.reply_markup.inline_keyboard:
                     for btn in row:
-                        if getattr(btn, "url", None) and "t.me/" in getattr(btn, "url", None): here_url = getattr(btn, "url", None); break
+                        if btn.url and "t.me/" in btn.url: here_url = btn.url; break
                     if here_url: break
             if not here_url:
                 text = msg.text or msg.caption or ""
@@ -1695,15 +2427,15 @@ class AM:
             try:
                 msg_fresh = await client.get_messages(chat_id, msg_id)
                 if msg_fresh and msg_fresh.reply_markup:
-                    for row in keyboard_rows(msg_fresh):
+                    for row in msg_fresh.reply_markup.inline_keyboard:
                         for btn in row:
                             txt = (btn.text or "").strip()
                             if any(k in txt for k in ["المشاركة", "شارك", "سحب", "اشترك"]):
                                 try:
-                                    if getattr(btn, "callback_data", None):
-                                        await client.request_callback_answer(chat_id, msg_id, getattr(btn, "callback_data", None))
-                                    elif getattr(btn, "url", None):
-                                        await self._follow_and_handle_conditions(client, getattr(btn, "url", None), name)
+                                    if btn.callback_data:
+                                        await client.request_callback_answer(chat_id, msg_id, btn.callback_data)
+                                    elif btn.url:
+                                        await self._follow_and_handle_conditions(client, btn.url, name)
                                     await asyncio.sleep(1)
                                 except: pass
                                 break
@@ -1734,13 +2466,13 @@ class AM:
                 try:
                     inner_msg = await client.get_messages(inner_chat, inner_id)
                     if inner_msg and inner_msg.reply_markup:
-                        for row in keyboard_rows(inner_msg):
+                        for row in inner_msg.reply_markup.inline_keyboard:
                             for btn in row:
-                                if getattr(btn, "url", None) and "t.me/" in getattr(btn, "url", None):
-                                    await self._follow_and_handle_conditions(client, getattr(btn, "url", None), name); return
-                                elif getattr(btn, "callback_data", None):
+                                if btn.url and "t.me/" in btn.url:
+                                    await self._follow_and_handle_conditions(client, btn.url, name); return
+                                elif btn.callback_data:
                                     try:
-                                        await client.request_callback_answer(inner_chat, inner_id, getattr(btn, "callback_data", None))
+                                        await client.request_callback_answer(inner_chat, inner_id, btn.callback_data)
                                         await asyncio.sleep(1)
                                     except: pass
                                     return
@@ -1757,7 +2489,7 @@ class AM:
             except: pass
             if not target_msg: break
             text = target_msg.text or target_msg.caption or ""
-            buttons = keyboard_rows(target_msg)
+            buttons = target_msg.reply_markup.inline_keyboard
             is_join_request = any(k in text for k in ["انضم", "اشترك", "قناة", "قناه", "تفضل بالانضمام", "يجب الانضمام", "شترك بالقناه", "عليك الانضمام", "الاشتراك", "للاشتراك", "كون مشترك"])
             if is_join_request:
                 channels = re.findall(r'@([A-Za-z0-9_]{4,})', text)
@@ -1778,10 +2510,10 @@ class AM:
                         btn_text = (btn.text or "").strip()
                         if any(k in btn_text for k in ["تحقق", "تأكيد", "انضممت", "تم", "متابعة", "متابعه", "التحقق"]):
                             try:
-                                if getattr(btn, "callback_data", None):
-                                    await client.request_callback_answer(bot_username, target_msg.id, getattr(btn, "callback_data", None))
-                                elif getattr(btn, "url", None):
-                                    await self._follow_and_handle_conditions(client, getattr(btn, "url", None), name)
+                                if btn.callback_data:
+                                    await client.request_callback_answer(bot_username, target_msg.id, btn.callback_data)
+                                elif btn.url:
+                                    await self._follow_and_handle_conditions(client, btn.url, name)
                                 await asyncio.sleep(2); verify_clicked = True; send_time = time.time()
                             except: pass
                             break
@@ -1793,20 +2525,11 @@ class AM:
             if result is not None:
                 if await self.click_button_by_text(client, target_msg, bot_username, str(result)):
                     await asyncio.sleep(2); send_time = time.time(); continue
-            tgt = extract_target_emoji(text)
-            if tgt:
-                btn = find_emoji_button(buttons, tgt)
-                if btn:
-                    if await self.click_button_obj(client, target_msg, bot_username, btn):
-                        await asyncio.sleep(2); send_time = time.time(); continue
-            if buttons and (is_emoji_captcha_text(text) or custom_emoji_parts(target_msg)):
-                ok_t, _d = await self.solve_emoji_captcha_precise(client, bot_username, target_msg, name)
-                if not ok_t:
-                    await rescue_captcha_with_owner(
-                        bot_client(), client, target_msg, bot_username,
-                        name=name, cache_key=bot_username, reason=_d
-                    )
-                await asyncio.sleep(2); send_time = time.time(); continue
+            tgt = cap_target(target_msg)
+            if tgt.get("doc") or tgt.get("alt") or is_emoji_captcha_text(text):
+                ok_e, _lbl = await self._premium_solve(client, bot_username, target_msg, name)
+                if ok_e:
+                    await asyncio.sleep(2); send_time = time.time(); continue
             code = solve_captcha_numbers(text)
             if code:
                 if await self.click_button_by_text(client, target_msg, bot_username, code):
@@ -1817,10 +2540,10 @@ class AM:
                     btn_text = (btn.text or "").strip()
                     if any(k in btn_text for k in ["المشاركة", "اشترك", "شارك", "سجل", "تسجيل"]):
                         try:
-                            if getattr(btn, "callback_data", None):
-                                await client.request_callback_answer(bot_username, target_msg.id, getattr(btn, "callback_data", None))
-                            elif getattr(btn, "url", None):
-                                await self._follow_and_handle_conditions(client, getattr(btn, "url", None), name)
+                            if btn.callback_data:
+                                await client.request_callback_answer(bot_username, target_msg.id, btn.callback_data)
+                            elif btn.url:
+                                await self._follow_and_handle_conditions(client, btn.url, name)
                             await asyncio.sleep(1.5); send_time = time.time(); success_btn = True
                         except: pass
                         break
@@ -1884,37 +2607,20 @@ class AM:
                 for ch in channels: await self.join_ch(client, ch)
             link = bot_link.replace("https://t.me/","").replace("http://t.me/","")
             if "?" in link:
-                bot_username, param = link.split("?",1)
-                bot_username = bot_username.strip()
-                start_param = param.replace("start=","").strip()
-                await client.send_message(bot_username, f"/start {start_param}")
+                bot_name, param = link.split("?",1)
+                bot_name = bot_name.strip()
+                start_text = f"/start {param.replace('start=','').strip()}"
             else:
-                bot_username = link.strip(); start_param = ""
-                await client.send_message(bot_username, "/start")
-
-            # كابتشا؟ نحلها، وإذا ما عرفناها تروح للمالكين
-            cap = None
-            try:
-                await asyncio.sleep(0.8)
-                async for msg in client.get_chat_history(bot_username, limit=3):
-                    if getattr(msg, "reply_markup", None) is None: continue
-                    t = (msg.text or msg.caption or "")
-                    if not keyboard_buttons(msg)[0]: continue
-                    if (is_emoji_captcha_text(t) or custom_emoji_parts(msg)
-                            or solve_math_captcha(t) is not None
-                            or getattr(msg, "photo", None) is not None):
-                        cap = msg; break
-            except Exception:
-                cap = None
-
-            if cap is not None:
-                ok, desc = await self.solve_emoji_captcha_precise(client, bot_username, cap, name)
-                if ok: return True, f"✅ {name} - كابتشا محلولة"
-                ok2, desc2, _saved = await rescue_captcha_with_owner(
-                    bot_client(), client, cap, bot_username,
-                    name=name, cache_key=bot_link, reason=desc
-                )
-                return ok2, desc2
+                bot_name = link.strip(); start_text = "/start"
+            await client.send_message(bot_name, start_text)
+            await asyncio.sleep(0.8)
+            joined = await self.auto_join_from_bot(client, bot_name, name)
+            if joined:
+                await asyncio.sleep(0.4)
+                try: await client.send_message(bot_name, start_text)
+                except Exception: pass
+                await asyncio.sleep(0.6)
+                await self.auto_join_from_bot(client, bot_name, name)
             return True, f"✅ {name}"
         except: return False, f"❌ {name}"
     async def mass_ref(self, uid, accs, link, channels, msg=None, mode="seconds", interval_seconds=5):
@@ -2139,7 +2845,7 @@ class AM:
                 if success: ok += 1
                 else: fail += 1
         return ok, fail, time.time()-start
-    async def check_spam(self, bot_client, msg):
+    async def check_spam(self, bot_client, msg, uid=None):
         accs = db.all_acc()
         if not accs: await msg.edit_text("❌ لا حسابات"); return
         ok_count = banned_count = 0
@@ -2153,7 +2859,7 @@ class AM:
                         if "رائع" in spam_msg.text or "free" in spam_msg.text.lower(): ok_count += 1
                         else: banned_count += 1
             except: banned_count += 1
-        await msg.edit_text(f"🔍 ✅ {ok_count} | ⚠️ {banned_count}", reply_markup=menu(OWNER_ID))
+        await msg.edit_text(f"🔍 ✅ {ok_count} | ⚠️ {banned_count}", reply_markup=menu(uid or OWNER_ID))
     async def get_otp_for_account(self, acc):
         client = await self.get_client(acc['user_id'])
         if not client: return False, "الحساب غير شغال", None
@@ -2176,559 +2882,6 @@ class AM:
 
 am = AM()
 # ═══ نهاية الجزء 3 ═══
-# ═══════════════════════════════════════════════════════════════
-# 📥 محرك استيراد الجلسات المتوازي
-#    • حتى 50 جلسة بنفس اللحظة (لا أكثر) والباقي بالطابور
-#    • وضعان: 🚀 فائق (بدون حد) / ⚡ 16 جلسة بالثانية
-# ═══════════════════════════════════════════════════════════════
-IMPORT_WORK_DIR = os.path.join(TEMP, "session_import")
-os.makedirs(IMPORT_WORK_DIR, exist_ok=True)
-
-# تنظيف أي بقايا من تشغيل سابق (المهام ما تتخزن)
-try:
-    for _p in glob.glob(os.path.join(IMPORT_WORK_DIR, "*")):
-        try:
-            shutil.rmtree(_p, ignore_errors=True) if os.path.isdir(_p) else os.remove(_p)
-        except Exception:
-            pass
-except Exception:
-    pass
-
-IMPORT_MAX_PARALLEL = 50        # أقصى توازي مسموح
-IMPORT_RATE_FAST = 0            # 0 = بدون حد (وضع فائق)
-IMPORT_RATE_16 = 16             # 16 جلسة بالثانية
-IMPORT_TRIES = 3                # محاولات لكل جلسة
-IMPORT_AUTOSTART_DELAY = 4.0    # يبدأ تلقائياً بعد 4 ثواني من آخر ملف
-
-
-def imp_mode_label(mode):
-    return "🚀 فائق — 50 بالتوازي" if mode == "fast" else "⚡ 16 جلسة/ثانية"
-
-
-def imp_fmt_time(sec):
-    sec = int(max(0, sec))
-    return f"{sec // 60:02d}:{sec % 60:02d}"
-
-
-class _RateLimiter:
-    """بوابة بدايات بمعدل محدد بالثانية (مثلاً 16/ث)"""
-
-    def __init__(self, per_second):
-        self.interval = (1.0 / per_second) if per_second else 0.0
-        self._lock = None
-        self._next = 0.0
-
-    @property
-    def lock(self):
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
-
-    async def acquire(self):
-        if not self.interval:
-            return
-        async with self.lock:
-            now = time.monotonic()
-            slot = now if now > self._next else self._next
-            self._next = slot + self.interval
-            delay = slot - now
-        if delay > 0:
-            await asyncio.sleep(delay)
-
-
-def _safe_extract_zip(zpath, target):
-    out = []
-    with zipfile.ZipFile(zpath) as z:
-        for info in z.infolist():
-            name = info.filename
-            if not name or name.endswith("/"):
-                continue
-            norm = os.path.normpath(name)
-            if norm.startswith("..") or os.path.isabs(norm):
-                continue
-            dest = os.path.join(target, norm)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with z.open(info) as src, open(dest, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            out.append(dest)
-    return out
-
-
-def _looks_like_session_string(s):
-    if not s or len(s) < 100:
-        return False
-    if not re.fullmatch(r"[A-Za-z0-9_\-+/=]+", s):
-        return False
-    try:
-        raw = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-    except Exception:
-        return False
-    return len(raw) > 200
-
-
-def _is_encrypted_session(s):
-    """هل النص مشفّر بمفتاح البوت (ناتج enc)؟"""
-    try:
-        plain = dec(s)
-    except Exception:
-        return False
-    return plain != s and _looks_like_session_string(plain)
-
-
-class SessionImporter:
-    """يستورد جلسات .session / zip / json / txt بتوازي قابل للضبط"""
-
-    def __init__(self):
-        self.jobs = {}
-
-    # ─────────── إدارة المهمة ───────────
-    def get_job(self, uid):
-        return self.jobs.get(uid)
-
-    def new_job(self, uid, mode="fast"):
-        self.drop_job(uid)
-        wdir = os.path.join(IMPORT_WORK_DIR, f"u{uid}_{int(time.time())}")
-        os.makedirs(wdir, exist_ok=True)
-        job = {
-            "uid": uid, "mode": mode, "dir": wdir,
-            "files": [], "items": [], "running": False, "cancelled": False,
-            "task": None, "auto": None, "msg": None, "stats": None,
-            "started": 0.0, "last_ui": 0.0,
-        }
-        self.jobs[uid] = job
-        return job
-
-    def drop_job(self, uid, remove_files=True):
-        job = self.jobs.pop(uid, None)
-        if not job:
-            return
-        for t in (job.get("task"), job.get("auto")):
-            if t and not t.done():
-                t.cancel()
-        if remove_files:
-            shutil.rmtree(job["dir"], ignore_errors=True)
-
-    # ─────────── تفكيك الملفات إلى مهام ───────────
-    def add_file(self, uid, path):
-        job = self.get_job(uid) or self.new_job(uid)
-        job["files"].append(path)
-        return job
-
-    def build_items(self, job):
-        items = []
-        for i, p in enumerate(job["files"]):
-            items.extend(self._items_from_path(job, p, depth=0, tag=f"f{i}"))
-        job["items"] = items
-        return items
-
-    def _items_from_path(self, job, path, depth=0, tag=""):
-        items = []
-        if depth > 3 or not os.path.isfile(path):
-            return items
-        name = os.path.basename(path)
-        low = name.lower()
-        if low.endswith("-journal"):
-            return items
-        if zipfile.is_zipfile(path):
-            tgt = os.path.join(job["dir"], f"un{tag}{depth}{random.randint(100, 999)}")
-            os.makedirs(tgt, exist_ok=True)
-            try:
-                extracted = _safe_extract_zip(path, tgt)
-            except Exception as e:
-                return [{"kind": "bad", "label": name, "error": f"zip تالف: {str(e)[:40]}"}]
-            for f in sorted(extracted):
-                items.extend(self._items_from_path(job, f, depth + 1, tag))
-            return items
-        if low.endswith(".session"):
-            return [{"kind": "file", "path": path, "label": name}]
-        if low.endswith(".json"):
-            return self._items_from_json(path, name)
-        if low.endswith((".txt", ".text", ".csv")):
-            return self._items_from_txt(path, name)
-        # نوع غير معروف → نحاول تحسس المحتوى
-        try:
-            with open(path, "rb") as f:
-                head_b = f.read(16)
-            if head_b.startswith(b"SQLite format 3"):
-                return [{"kind": "file", "path": path, "label": name}]
-        except Exception:
-            pass
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                head = f.read(4096)
-        except Exception:
-            return [{"kind": "bad", "label": name, "error": "نوع ملف غير مدعوم"}]
-        s = head.strip()
-        if s.startswith("{") or s.startswith("["):
-            return self._items_from_json(path, name)
-        first = [l.strip() for l in s.splitlines() if l.strip()]
-        if first and _looks_like_session_string(first[0].strip("\"' ")):
-            return self._items_from_txt(path, name)
-        return [{"kind": "bad", "label": name, "error": "نوع ملف غير مدعوم"}]
-
-    def _items_from_json(self, path, label):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
-            return [{"kind": "bad", "label": label, "error": f"JSON تالف: {str(e)[:40]}"}]
-        if isinstance(data, dict):
-            picked = None
-            for key in ("sessions", "accounts", "data", "items", "result"):
-                if isinstance(data.get(key), list):
-                    picked = data[key]
-                    break
-            data = picked if picked is not None else [data]
-        if not isinstance(data, list):
-            return [{"kind": "bad", "label": label, "error": "صيغة JSON غير معروفة"}]
-        items = []
-        for i, row in enumerate(data):
-            tag = f"{label}#{i + 1}"
-            if isinstance(row, str):
-                items.append(self._string_item(row, tag))
-            elif isinstance(row, dict):
-                ss = row.get("session_string") or row.get("session") or row.get("string")
-                if not ss:
-                    items.append({"kind": "bad", "label": tag, "error": "بدون session_string"})
-                    continue
-                hint = row.get("first_name") or row.get("phone") or ""
-                items.append(self._string_item(ss, tag, hint))
-        return items
-
-    def _items_from_txt(self, path, label):
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.read().splitlines()
-        except Exception as e:
-            return [{"kind": "bad", "label": label, "error": str(e)[:40]}]
-        items = []
-        n = 0
-        for line in lines:
-            s = line.strip().strip("\"'").strip()
-            if not s or s.startswith("#") or s.startswith("//"):
-                continue
-            n += 1
-            items.append(self._string_item(s, f"{label}#{n}"))
-        if n == 0:
-            return [{"kind": "bad", "label": label, "error": "ما بيها نصوص جلسات"}]
-        return items
-
-    def _string_item(self, s, label, hint=""):
-        s = (s or "").strip()
-        if not _looks_like_session_string(s):
-            return {"kind": "bad", "label": label, "error": "نص جلسة غير صالح"}
-        stored = s if _is_encrypted_session(s) else enc(s)
-        return {"kind": "string", "value": stored, "label": label, "hint": hint}
-
-    # ─────────── التشغيل ───────────
-    async def run(self, job, progress=None):
-        job["started"] = time.time()
-        job["last_ui"] = 0.0
-        stats = {"ok": 0, "dup": 0, "fail": 0, "done": 0, "total": 0, "errors": {}}
-        job["stats"] = stats
-        try:
-            items = self.build_items(job)
-            stats["total"] = len(items)
-            if not items:
-                return stats
-            rate = IMPORT_RATE_FAST if job["mode"] == "fast" else IMPORT_RATE_16
-            limiter = _RateLimiter(rate)
-            workers_count = max(1, min(IMPORT_MAX_PARALLEL, len(items)))
-            sem = asyncio.Semaphore(workers_count)
-            cursor = {"i": 0}
-            lock = asyncio.Lock()
-
-            async def worker():
-                while True:
-                    if job["cancelled"]:
-                        return
-                    async with lock:
-                        idx = cursor["i"]
-                        cursor["i"] += 1
-                    if idx >= len(items):
-                        return
-                    await limiter.acquire()
-                    async with sem:
-                        res = await self._import_item(job, items[idx], idx)
-                    stats["done"] += 1
-                    st = res.get("status")
-                    if st == "ok":
-                        stats["ok"] += 1
-                    elif st == "dup":
-                        stats["dup"] += 1
-                    else:
-                        stats["fail"] += 1
-                        reason = (res.get("reason") or "خطأ")[:70]
-                        stats["errors"][reason] = stats["errors"].get(reason, 0) + 1
-                    if progress:
-                        try:
-                            await progress(stats)
-                        except Exception:
-                            pass
-
-            tasks = [asyncio.create_task(worker()) for _ in range(workers_count)]
-            job["task"] = asyncio.gather(*tasks, return_exceptions=True)
-            await job["task"]
-            return stats
-        finally:
-            job["running"] = False
-
-    async def _import_item(self, job, item, idx):
-        if item.get("kind") == "bad":
-            return {"status": "fail", "reason": item.get("error", "ملف غير مدعوم")}
-        last = {"status": "fail", "reason": "خطأ غير معروف"}
-        for attempt in range(IMPORT_TRIES):
-            if job["cancelled"]:
-                return {"status": "fail", "reason": "ملغى"}
-            try:
-                res = await self._import_once(job, item, idx)
-            except Exception as e:
-                res = {"status": "fail", "reason": self._err(e)}
-            if res.get("status") != "fail":
-                return res
-            last = res
-            reason = res.get("reason", "")
-            if reason.startswith("FloodWait"):
-                wait = 5
-                m = re.search(r"FloodWait (\d+)", reason)
-                if m:
-                    wait = int(m.group(1))
-                await asyncio.sleep(min(wait, 30))
-                continue
-            if any(k in reason for k in ("محذوف", "ملغاة", "مسحوبة", "محظور", "منتهية", "مستخدمة بمكانين")):
-                return res
-            await asyncio.sleep(1.5 * (attempt + 1))
-        return last
-
-    async def _import_once(self, job, item, idx):
-        kind = item.get("kind")
-        if kind == "bad":
-            return {"status": "fail", "reason": item.get("error", "ملف غير مدعوم")}
-        if kind == "string":
-            return await self._from_string(item, idx)
-        if kind == "file":
-            return await self._from_file(job, item, idx)
-        return {"status": "fail", "reason": "نوع غير مدعوم"}
-
-    async def _from_string(self, item, idx):
-        stored = item["value"]
-        plain = dec(stored) if _is_encrypted_session(stored) else stored
-        client = None
-        try:
-            client = Client(
-                f"imp_str_{idx}", api_id=API_ID, api_hash=API_HASH,
-                session_string=plain, in_memory=True, no_updates=True,
-                device_model="Zaka", system_version="1.0", app_version="1.0"
-            )
-            await client.start()
-            me = await client.get_me()
-            return self._save(me, plain, item.get("hint") or item.get("label"))
-        finally:
-            if client:
-                try:
-                    await client.stop()
-                except Exception:
-                    pass
-
-    async def _from_file(self, job, item, idx):
-        run_dir = os.path.join(job["dir"], "run")
-        os.makedirs(run_dir, exist_ok=True)
-        name = f"s{idx}_{random.randint(1000, 9999)}"
-        dst = os.path.join(run_dir, name + ".session")
-        shutil.copy2(item["path"], dst)
-        client = None
-        try:
-            client = Client(
-                name, api_id=API_ID, api_hash=API_HASH, workdir=run_dir, no_updates=True,
-                device_model="Zaka", system_version="1.0", app_version="1.0"
-            )
-            await client.start()
-            me = await client.get_me()
-            ss = await client.export_session_string()
-            return self._save(me, ss, item.get("label"))
-        finally:
-            if client:
-                try:
-                    await client.stop()
-                except Exception:
-                    pass
-            for p in (dst, dst + "-journal"):
-                try:
-                    if os.path.exists(p):
-                        os.remove(p)
-                except Exception:
-                    pass
-
-    def _save(self, me, session_string, hint=""):
-        acc_uid = me.id
-        if db.get_by_uid(acc_uid):
-            return {"status": "dup", "reason": "موجود مسبقاً"}
-        first = getattr(me, "first_name", None) or hint or str(acc_uid)
-        db.add_acc(
-            getattr(me, "phone_number", "") or "",
-            getattr(me, "username", "") or "",
-            first, acc_uid, enc(session_string), ""
-        )
-        return {"status": "ok", "reason": first}
-
-    @staticmethod
-    def _err(e):
-        name = type(e).__name__
-        if isinstance(e, FloodWait):
-            return f"FloodWait {getattr(e, 'value', 0)}"
-        mapping = {
-            "UserDeactivated": "حساب محذوف/معطل",
-            "UserDeactivatedBan": "حساب محظور",
-            "AuthKeyUnregistered": "الجلسة ملغاة",
-            "AuthKeyDuplicated": "الجلسة مستخدمة بمكانين",
-            "AuthKeyInvalid": "مفتاح جلسة غير صالح",
-            "SessionRevoked": "الجلسة مسحوبة",
-            "SessionExpired": "الجلسة منتهية",
-            "UserAlreadyParticipant": "موجود مسبقاً",
-            "ApiIdInvalid": "API_ID/HASH غير صحيح",
-            "Unauthorized": "جلسة غير صالحة",
-            "OperationalError": "ملف جلسة بصيغة مختلفة (مو Pyrogram)",
-            "DatabaseError": "ملف جلسة تالف",
-            "ValueError": "جلسة غير صالحة",
-        }
-        return mapping.get(name, f"{name}: {str(e)[:50]}")
-
-
-importer = SessionImporter()
-
-
-def imp_mode_menu():
-    return InlineKeyboardMarkup([
-        [KbBtn("🚀 فائق السرعة — 50 بالتوازي", callback_data="impmode_fast", style="success")],
-        [KbBtn("⚡ 16 جلسة بالثانية", callback_data="impmode_16", style="primary")],
-        [KbBtn("🔙 رجوع", callback_data="menu_acc", style="primary")],
-    ])
-
-
-def imp_running_menu():
-    return InlineKeyboardMarkup([[KbBtn("⏹ إلغاء الاستيراد", callback_data="impstop", style="danger")]])
-
-
-def imp_collect_menu(count):
-    return InlineKeyboardMarkup([
-        [KbBtn(f"▶️ ابدأ الآن ({count})", callback_data="impgo", style="success")],
-        [KbBtn("⏹ إغلاق", callback_data="impclose", style="danger")],
-    ])
-
-
-def imp_collect_text(job):
-    return (
-        f"📥 **استيراد الجلسات**\n{imp_mode_label(job['mode'])}\n\n"
-        f"أرسل ملفات الجلسات (تكدر ترسل أكثر من ملف، تتراكم):\n"
-        f"• `.session`\n"
-        f"• `.zip` (بيه جلسات أو مجلدات)\n"
-        f"• `.json` (نفس صيغة التصدير)\n"
-        f"• `.txt` (سطر لكل جلسة)\n\n"
-        f"📦 الملفات المستلمة: `{len(job['files'])}`\n"
-        f"⏳ يبدأ تلقائياً بعد {int(IMPORT_AUTOSTART_DELAY)} ثواني من آخر ملف"
-    )
-
-
-async def imp_autostart(uid):
-    try:
-        await asyncio.sleep(IMPORT_AUTOSTART_DELAY)
-    except asyncio.CancelledError:
-        return
-    job = importer.get_job(uid)
-    if not job or job.get("running") or not job.get("files"):
-        return
-    asyncio.create_task(imp_start(uid))
-
-
-async def imp_start(uid):
-    job = importer.get_job(uid)
-    if not job or job.get("running"):
-        return
-    msg = job.get("msg")
-    if not job.get("files"):
-        if msg:
-            try:
-                await msg.edit_text("❌ ما وصلني أي ملف — أرسل ملف جلسات أولاً",
-                                    reply_markup=imp_collect_menu(0))
-            except Exception:
-                pass
-        return
-    job["running"] = True
-    job["cancelled"] = False
-    states.pop(uid, None)
-    auto = job.get("auto")
-    if auto and not auto.done():
-        auto.cancel()
-
-    if msg:
-        try:
-            await msg.edit_text(f"⏳ **جاري قراءة الملفات...**\n{imp_mode_label(job['mode'])}",
-                                reply_markup=imp_running_menu())
-        except Exception:
-            pass
-
-    async def progress(stats):
-        now = time.time()
-        if now - job.get("last_ui", 0) < 1.5:
-            return
-        job["last_ui"] = now
-        elapsed = now - job.get("started", now)
-        rate = (stats["done"] / elapsed) if elapsed > 0.5 else 0
-        left = max(0, stats["total"] - stats["done"])
-        if not msg:
-            return
-        try:
-            await msg.edit_text(
-                f"📥 **الاستيراد شغّال**\n"
-                f"{imp_mode_label(job['mode'])}\n\n"
-                f"🧩 المهام: `{stats['total']}` | ⏳ بالطابور: `{left}`\n"
-                f"✅ نجح: `{stats['ok']}` | ⏭ مكرر: `{stats['dup']}` | ❌ فشل: `{stats['fail']}`\n"
-                f"📈 السرعة: `{rate:.1f}`/ثانية | ⏱ `{imp_fmt_time(elapsed)}`",
-                reply_markup=imp_running_menu()
-            )
-        except Exception:
-            pass
-
-    try:
-        stats = await importer.run(job, progress)
-    except Exception as e:
-        stats = job.get("stats") or {"ok": 0, "dup": 0, "fail": 0, "done": 0, "total": 0, "errors": {}}
-        stats["errors"][SessionImporter._err(e)] = stats["errors"].get(SessionImporter._err(e), 0) + 1
-
-    elapsed = time.time() - job.get("started", time.time())
-    done = stats.get("done", 0)
-    rate = (done / elapsed) if elapsed > 0.5 else 0
-    head = "⏹ **توقف الاستيراد**" if job.get("cancelled") else "✅ **خلص الاستيراد**"
-    text = (
-        f"{head}\n\n{imp_mode_label(job['mode'])}\n\n"
-        f"🧩 المهام: `{stats.get('total', 0)}`\n"
-        f"✅ نجح: `{stats.get('ok', 0)}`\n"
-        f"⏭ مكرر (موجود مسبقاً): `{stats.get('dup', 0)}`\n"
-        f"❌ فشل: `{stats.get('fail', 0)}`\n"
-        f"⏱ الوقت: `{imp_fmt_time(elapsed)}` — `{rate:.1f}`/ثانية\n"
-        f"📊 إجمالي حسابات البوت: `{db.count()}`"
-    )
-    top = sorted((stats.get("errors") or {}).items(), key=lambda kv: -kv[1])[:3]
-    if top:
-        text += "\n\n**أسباب الفشل:**\n" + "\n".join(f"• {r} × {n}" for r, n in top)
-    text += "\n\nالحسابات الجديدة تنشغل تلقائياً عند أول استخدام."
-    if msg:
-        try:
-            await msg.edit_text(text, reply_markup=menu_acc())
-        except Exception:
-            pass
-    try:
-        name, username = await get_user_info(uid)
-        await send_log(
-            f"📥 **استيراد جلسات**\n👤 {name} | {username}\n"
-            f"{imp_mode_label(job['mode'])}\n"
-            f"✅ {stats.get('ok', 0)} | ⏭ {stats.get('dup', 0)} | ❌ {stats.get('fail', 0)}"
-        )
-    except Exception:
-        pass
-    importer.drop_job(uid)
-
-
 # ═══ بداية الجزء 4 ═══
 
 states = {}; tmp = {}
@@ -2763,9 +2916,15 @@ def menu_acc():
         [KbBtn("➕ إضافة حساب", callback_data="add", style="success"), KbBtn("👤 عرض الحسابات", callback_data="list", style="primary")],
         [KbBtn("🗑 حذف حساب", callback_data="del_menu", style="danger")],
         [KbBtn("🔑 جلب OTP", callback_data="otp", style="primary")],
+        [KbBtn("📂 استيراد جلسات ملفات", callback_data="import_files", style="success")],
         [KbBtn("📥 استيراد JSON", callback_data="import_s", style="success"), KbBtn("📤 تصدير JSON", callback_data="export_json", style="primary")],
-        [KbBtn("⚡ استيراد جلسات متوازي (50)", callback_data="impmenu", style="success")],
         [KbBtn("🔙 رجوع", callback_data="main", style="primary")],
+    ])
+
+def import_done_menu():
+    return InlineKeyboardMarkup([
+        [KbBtn("✅ تم", callback_data="imp_done", style="success")],
+        [KbBtn("🔙 رجوع للحسابات", callback_data="menu_acc", style="primary")],
     ])
 
 def del_accounts_menu(page=0):
@@ -2882,7 +3041,7 @@ async def start_msg(c, m):
         "<b>   🤖 بوت رشق الإحالات</b>\n"
         "<b>╚══════════════════════╝</b>\n\n"
         f"<blockquote>👥 <b>الحسابات:</b> <code>{db.count()}</code>\n"
-        f"👑 <b>المالك:</b> <code>{owners_text()}</code>\n"
+        f"👑 <b>المالك:</b> <code>{OWNER_ID}</code>\n"
         f"⚡ <b>الحالة:</b> <i>يعمل ✅</i></blockquote>\n\n"
         "<b>📋 اختر القسم المطلوب من الأسفل 👇</b>"
     )
@@ -2907,7 +3066,7 @@ async def spam_command(c, m):
     uid = m.from_user.id
     if not db.is_admin(uid): return await m.reply("⛔ غير مصرح")
     msg = await m.reply("🛡 جاري فحص السبام...")
-    await am.check_spam(c, msg)
+    await am.check_spam(c, msg, uid)
 
 async def cb_handler(c, cb):
     uid = cb.from_user.id
@@ -2915,38 +3074,39 @@ async def cb_handler(c, cb):
     d = cb.data; mu = menu(uid)
 
     if d == "cancel_op": cancel_flags[uid] = True; await cb.answer("⏹"); return
-
-    # ═══ جواب كابتشا الإنقاذ (من المالكين) ═══
-    if d.startswith("capck_"):
-        parts = d.split("_")
-        if len(parts) < 3: return await cb.answer("⚠️", show_alert=True)
-        token, what = parts[1], parts[2]
-        entry = captcha_queue.get(token)
-        if not entry:
-            return await cb.answer("⌛ خلصت — الحساب تحرك", show_alert=True)
-        if entry.get("result") is not None:
-            return await cb.answer("✅ انحلت من قبل", show_alert=True)
-        if what == "skip":
-            entry["result"] = "skip"
-            return await cb.answer("⏭ تخطي")
-        try: idx = int(what)
-        except Exception: return await cb.answer("⚠️", show_alert=True)
-        ch = entry.get("choices") or []
-        if not (0 <= idx < len(ch)):
-            return await cb.answer("⚠️ خيار غير موجود", show_alert=True)
-        entry["result"] = {"choice": ch[idx]}
-        await cb.answer("✅ تم — جاري التطبيق")
-        try: await cb.message.edit_reply_markup(reply_markup=None)
+    elif d in ("resend_code", "call_code"):
+        data = tmp.get(uid)
+        if not data or not data.get("client"):
+            return await cb.answer("❌ ابدأ من جديد: ➕ إضافة حساب", show_alert=True)
+        try: await cb.answer("⏳")
         except Exception: pass
-        return
+        if d == "call_code":
+            old_c = data.get("client")
+            try: await old_c.stop()
+            except Exception: pass
+            r = await am.send_code(data["phone"], force_call=True)
+            if not r.get("ok"):
+                states[uid] = "code"
+                return await cb.message.edit_text(r.get("err", "❌"), reply_markup=code_menu())
+            tmp[uid] = {"client": r["client"], "phone": data["phone"], "hash": r["hash"]}
+            states[uid] = "code"
+            return await cb.message.edit_text(code_screen_text(data["phone"], r), reply_markup=code_menu())
+        r = await am.resend_code(data["client"], data["phone"], data["hash"])
+        if not r.get("ok"):
+            states[uid] = "code"
+            return await cb.message.edit_text(r.get("err", "❌"), reply_markup=code_menu())
+        data["hash"] = r["hash"]; tmp[uid] = data; states[uid] = "code"
+        await cb.message.edit_text(code_screen_text(data["phone"], r), reply_markup=code_menu())
 
     # ═══ اختيار إجابة كابتشا يدوي ═══
     if d.startswith("capans_"):
-        clicked_msg_id = cb.message.id
-        if clicked_msg_id in pending_captchas:
-            pending_captchas[clicked_msg_id]["result"] = d
+        if not is_owner(uid):
+            return await cb.answer("🔒", show_alert=True)
+        clicked_key = (cb.message.chat.id, cb.message.id)
+        if clicked_key in pending_captchas:
+            pending_captchas[clicked_key]["result"] = d
             await cb.answer("✅ تم الاختيار")
-            print(f"[DEBUG] كابتشا {clicked_msg_id}: اخترت {d}")
+            print(f"[DEBUG] كابتشا {clicked_key}: اخترت {d}")
         else:
             await cb.answer("⚠️ خلصت", show_alert=True)
         return
@@ -2954,40 +3114,6 @@ async def cb_handler(c, cb):
     if d == "main": await cb.message.edit_text("📋:", reply_markup=mu)
     elif d == "noop": await cb.answer("📋", show_alert=True)
     elif d == "menu_acc": await cb.message.edit_text("👤 **الحسابات**\n\nاختر:", reply_markup=menu_acc())
-
-    # ═══ استيراد جلسات متوازي ═══
-    elif d == "impmenu":
-        await cb.answer()
-        await cb.message.edit_text(
-            "📥 **استيراد الجلسات — اختر السرعة**\n\n"
-            "🚀 **فائق**: 50 جلسة بنفس اللحظة، أقصى سرعة\n"
-            "⚡ **16/ثانية**: 16 جلسة بالثانية، أهدأ على الحسابات\n\n"
-            "بالوضعين: الباقي ينتظر بالطابور ويدخل تلقائياً.",
-            reply_markup=imp_mode_menu()
-        )
-    elif d in ("impmode_fast", "impmode_16"):
-        mode = "fast" if d == "impmode_fast" else "r16"
-        job = importer.new_job(uid, mode)
-        job["msg"] = cb.message
-        states[uid] = "import_collect"
-        await cb.answer(f"✅ {imp_mode_label(mode)}")
-        await cb.message.edit_text(imp_collect_text(job), reply_markup=imp_collect_menu(0))
-    elif d == "impgo":
-        await cb.answer("🚀")
-        asyncio.create_task(imp_start(uid))
-    elif d == "impstop":
-        job = importer.get_job(uid)
-        if job:
-            job["cancelled"] = True
-        await cb.answer("⏹ جاري الإيقاف")
-    elif d == "impclose":
-        job = importer.get_job(uid)
-        if job:
-            job["cancelled"] = True
-        importer.drop_job(uid)
-        states.pop(uid, None)
-        await cb.answer("⏹")
-        await cb.message.edit_text("👤 **الحسابات**\n\nاختر:", reply_markup=menu_acc())
     elif d == "menu_ref": await cb.message.edit_text("🚀 **رشق إحالات**\n\nاختر:", reply_markup=menu_ref())
     elif d == "menu_vote": await cb.message.edit_text("🗳 **تصويتات**\n\nاختر:", reply_markup=menu_vote())
     elif d == "menu_roulette": await cb.message.edit_text("🎰 **رشق روليتات + تعليقات**\n\nاختر:", reply_markup=menu_roulette())
@@ -3203,13 +3329,28 @@ async def cb_handler(c, cb):
         ok, fail, total_left, total_failed, elapsed, cancelled = await am.mass_clean_accounts_turbo(uid, accs, msg)
         await msg.edit_text(f"🧹⚡ **تم!**\n✅ {ok}\n📤 {total_left}\n❌ {fail}", reply_markup=menu_tools())
     elif d == "import_s": states[uid] = "import_file"; await cb.message.edit_text("📥 أرسل ملف JSON:")
+    elif d == "import_files":
+        states[uid] = "import_sess"; tmp.pop(uid, None)
+        await cb.message.edit_text(
+            "📂 **استيراد جلسات من ملفات**\n\n"
+            "ابعت لي دلوقتي:\n"
+            "• ملف `.session` (Telethon أو Pyrogram)\n"
+            "• أو ملف `.zip` جواه جلسات كتير\n"
+            "• أو ملف JSON بتصدير البوت\n\n"
+            "تقدر تبعت كذا ملف ورا بعض، وأنا أضيفهم كلهم وأشغلهم على طول.\n"
+            "لما تخلص اضغط ✅ تم.",
+            reply_markup=InlineKeyboardMarkup([[KbBtn("✅ تم", callback_data="imp_done", style="primary")]])
+        )
+    elif d == "imp_done":
+        states.pop(uid, None); tmp.pop(uid, None)
+        await cb.message.edit_text(f"👤 **الحسابات**\n\n📊 إجمالي الحسابات: {db.count()}", reply_markup=menu_acc())
     elif d == "export_json":
         msg = await cb.message.edit_text("⏳..."); ok, path, cnt = export_sessions_json()
         if ok: await cb.message.reply_document(path, caption=f"✅ {cnt}"); await msg.edit_text(f"✅ {cnt}", reply_markup=menu_acc())
     elif d == "spam_check":
         if db.count() == 0: return await cb.message.edit_text("❌", reply_markup=menu_tools())
         msg = await cb.message.edit_text("🛡 جاري فحص السبام...")
-        await am.check_spam(c, msg)
+        await am.check_spam(c, msg, uid)
     elif d == "admin_manage":
         if not is_owner(uid): return await cb.answer("🔒", show_alert=True)
         await cb.message.edit_text("👑 **إدارة المشرفين**", reply_markup=admin_manage_menu())
@@ -3255,50 +3396,6 @@ async def msg_handler(c, m):
     if not db.is_admin(uid): return
     s = states.get(uid); t = m.text.strip() if m.text else ""
 
-    # ═══ المالك يرسل جواب كابتشا كنص ═══
-    if t and not t.startswith("/") and s is None:
-        _tok = captcha_text_wait.get(uid)
-        _entry = captcha_queue.get(_tok) if _tok else None
-        if _entry is not None and _entry.get("result") is None:
-            _entry["result"] = {"text": t}
-            captcha_text_wait.pop(uid, None)
-            return await m.reply("✅ استلمت الجواب — جاري تطبيقه")
-
-    # ═══ استيراد الجلسات المتوازي: جمع الملفات ═══
-    if s == "import_collect":
-        job = importer.get_job(uid)
-        if not job:
-            states.pop(uid, None)
-            return
-        if m.document:
-            idx = len(job["files"]) + 1
-            safe = re.sub(r"[^\w.\-]", "_", m.document.file_name or f"file{idx}")
-            dest = os.path.join(job["dir"], f"src{idx}_{safe}")
-            try:
-                await m.download(file_name=dest)
-            except Exception as e:
-                return await m.reply(f"❌ تعذر تحميل الملف: {str(e)[:60]}")
-            job["files"].append(dest)
-            try:
-                await job["msg"].edit_text(imp_collect_text(job),
-                                           reply_markup=imp_collect_menu(len(job["files"])))
-            except Exception:
-                pass
-            auto = job.get("auto")
-            if auto and not auto.done():
-                auto.cancel()
-            job["auto"] = asyncio.create_task(imp_autostart(uid))
-            return
-        low = (t or "").strip().lower()
-        if low in ("ابدأ", "ابدا", "start", "go", "تم", "ok", "✅"):
-            asyncio.create_task(imp_start(uid))
-            return
-        if low in ("إلغاء", "الغاء", "cancel", "stop", "⏹"):
-            importer.drop_job(uid)
-            states.pop(uid, None)
-            return await m.reply("⏹ تم الإلغاء", reply_markup=menu_acc())
-        return await m.reply("📥 أرسل ملف جلسات (‎.session / zip / json / txt) أو اضغط «ابدأ الآن»")
-
     if s == "admin_add_id":
         try:
             new_id = int(t); tmp[uid] = {"admin_id": new_id}; states[uid] = "admin_duration"
@@ -3321,6 +3418,45 @@ async def msg_handler(c, m):
             await m.reply(f"✅ تم!\n🆔 {tmp[uid]['admin_id']}\n⏰ {label}", reply_markup=admin_manage_menu())
         except: await m.reply("❌ رقم غير صحيح")
         states.pop(uid, None); tmp.pop(uid, None); return
+    if s == "import_sess":
+        if not m.document:
+            return await m.reply("📂 ابعت ملف `.session` أو `.zip` جواه جلسات (أو JSON بتصدير البوت).", reply_markup=import_done_menu())
+        fname = (getattr(m.document, "file_name", "") or "").lower()
+        wait = await m.reply("⏳ جاري الاستيراد...")
+        if fname.endswith(".json"):
+            fp = await m.download(file_name=f"{BACKUPS}/imp_{int(time.time())}.json")
+            ok, result = import_sessions_json(fp)
+            try: os.remove(fp)
+            except: pass
+            if ok and result:
+                loaded = await am.load_all()
+                await wait.edit_text(f"✅ **تم استيراد {result} حساب**\n🚀 شغال: {loaded}\n📊 إجمالي: {db.count()}\n\nتقدر تبعت ملف تاني أو اضغط ✅ تم.", reply_markup=import_done_menu())
+            elif ok:
+                await wait.edit_text("⚠️ الملف ده مشفيهوش جلسات (يمكن ده ملف إعدادات جانب الـ session).\nابعت ملف `.session` نفسه أو `.zip`.", reply_markup=import_done_menu())
+            else:
+                await wait.edit_text(f"❌ {result}", reply_markup=import_done_menu())
+            return
+        res = await am.import_session_files(m)
+        ok_n = len(res["ok"]); dup = res["dup"]; fails = res["fail"]
+        lines = [f"📂 **نتيجة الاستيراد**\n\n✅ اتضاف وشغال: {ok_n}"]
+        if dup: lines.append(f"♻️ موجود مسبقاً: {dup}")
+        if fails: lines.append(f"❌ فشل: {len(fails)}")
+        if res["ok"]:
+            lines.append("\n**الحسابات الجديدة:**")
+            lines += [f"• {n}" for n in res["ok"][:25]]
+        if fails:
+            lines.append("\n**أخطاء:**")
+            lines += [f"• {n} — {r}" for n, r in fails[:10]]
+        lines.append(f"\n📊 إجمالي الحسابات دلوقتي: {db.count()}")
+        if res["ok"]:
+            lines.append("✅ الحسابات دي جاهزة للرشق على طول.")
+        lines.append("تقدر تبعت ملف تاني، ولما تخلص اضغط ✅ تم.")
+        text_out = "\n".join(lines)
+        try: await wait.edit_text(text_out, reply_markup=import_done_menu())
+        except: await m.reply(text_out, reply_markup=import_done_menu())
+        name, username = await get_user_info(uid)
+        await send_log(f"📂 **استيراد جلسات ملفات**\n👤 {name} | {username}\n✅ {ok_n} | ♻️ {dup} | ❌ {len(fails)}")
+        return
     if s == "import_file":
         if m.document:
             msg = await m.reply("⏳..."); fp = await m.download(file_name=f"{BACKUPS}/imp_{int(time.time())}.json")
@@ -3345,8 +3481,9 @@ async def msg_handler(c, m):
         msg = await m.reply("⏳..."); result = await am.send_code(phone)
         if result['ok']:
             tmp[uid] = {"client": result['client'], "phone": phone, "hash": result['hash']}
-            states[uid] = "code"; await msg.edit_text("📨 أرسل الكود:")
-        else: await msg.edit_text(f"❌ {result['err']}"); states.pop(uid, None)
+            states[uid] = "code"
+            await msg.edit_text(code_screen_text(phone, result), reply_markup=code_menu())
+        else: await msg.edit_text(result['err']); states.pop(uid, None)
     elif s == "code":
         temp_data = tmp.get(uid)
         if not temp_data: states.pop(uid, None); return await m.reply("❌")
@@ -3357,7 +3494,9 @@ async def msg_handler(c, m):
             await send_log(f"➕ **حساب جديد**\n👤 الاسم: {result['name']}\n📱 `{temp_data['phone']}`\nبواسطة: {name} | {username}")
             states.pop(uid, None); tmp.pop(uid, None)
         elif result.get('need_pass'): states[uid] = "password"; await msg.edit_text("🔐 كلمة المرور:")
-        else: await msg.edit_text(f"❌ {result['err']}"); states.pop(uid, None); tmp.pop(uid, None)
+        else:
+            states[uid] = "code"
+            await msg.edit_text(result['err'], reply_markup=code_menu())
     elif s == "password":
         temp_data = tmp.get(uid)
         if not temp_data: states.pop(uid, None); return await m.reply("❌")
@@ -3706,7 +3845,7 @@ async def run_ref(uid, m, secs):
 
 async def main():
     print("="*40)
-    print(f"🤖 بوت رشق الإحالات | 👑 {owners_text()} | 📊 {db.count()}")
+    print(f"🤖 بوت رشق الإحالات | 👑 {OWNER_IDS_TXT} | 📊 {db.count()}")
     print(f"🎨 ألوان الأزرار: {'✅' if _HAS_STYLE else '⚠️'}")
     loaded = await am.load_all()
     print(f"✅ {loaded} جلسة")
@@ -3752,6 +3891,32 @@ async def main():
     try:
         await send_log(f"🤖 **البوت اشتغل**\n👤 @{me.username}\n📊 {db.count()} حساب\n⏰ `{datetime.now().strftime('%H:%M:%S')}`")
     except: pass
+    async def _auto_stop():
+        try:
+            mins = int(os.environ.get("RUN_MINUTES") or 0)
+        except Exception:
+            mins = 0
+        if mins <= 0:
+            return
+        await asyncio.sleep(mins * 60)
+        print(f"\u23f0 \u0627\u0646\u062a\u0647\u062a \u0645\u062f\u0629 \u0627\u0644\u062a\u0634\u063a\u064a\u0644 ({mins}) \u2014 \u0625\u064a\u0642\u0627\u0641")
+        try:
+            for _c in list(am.clients.values()):
+                try:
+                    await _c.stop()
+                except Exception:
+                    pass
+            am.clients.clear()
+        except Exception:
+            pass
+        try:
+            await app.stop()
+        except Exception:
+            pass
+        while True:
+            await asyncio.sleep(3600)
+
+    asyncio.create_task(_auto_stop())
     while True: await asyncio.sleep(1)
 
 if __name__ == "__main__":
