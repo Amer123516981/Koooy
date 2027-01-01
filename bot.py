@@ -2393,6 +2393,29 @@ class AM:
                     await msg.click(btn.text); await asyncio.sleep(CLICK_PAUSE); return True
             except: pass
         return False
+    async def v13_verify_click(self, client, bot_username):
+        """V13: بعد الانضمام للقناة — نضغط زر التحقق فقط (إن وجد) بدل إعادة إرسال /start"""
+        try:
+            got = await _recent_msgs(client, bot_username, 6)
+            msgs = list(got) if isinstance(got, (list, tuple)) else ([got] if got else [])
+            for mm in msgs:
+                mk = getattr(mm, "reply_markup", None)
+                if not mm or not mk: continue
+                for row in (getattr(mk, "inline_keyboard", None) or []):
+                    for b in row:
+                        bt = (getattr(b, "text", "") or "").strip()
+                        cb = getattr(b, "callback_data", None)
+                        if not cb or not bt: continue
+                        if any(k in bt for k in ("تحقق", "تأكيد", "تم الاشتراك", "لقد اشتركت", "تحقق من الاشتراك")):
+                            try:
+                                await client.request_callback_answer(bot_username, mm.id, cb, timeout=6)
+                            except Exception:
+                                pass
+                            await asyncio.sleep(_sp(0.6))
+                            return True
+        except Exception:
+            pass
+        return False
     async def solve_captcha_buttons(self, client, bot_username, name=""):
         try:
             await asyncio.sleep(0.12)
@@ -3439,6 +3462,7 @@ def menu_ref():
 
 def menu_vote():
     return InlineKeyboardMarkup([
+        [KbBtn("🛡 رشق بكابتشا قوية", callback_data="strong_captcha", style="danger")],
         [KbBtn("🔥 رشق تصويتات تناهيد", callback_data="vote_strong", style="danger")],
         [KbBtn("🗳 تصويت عادي", callback_data="vote", style="primary"), KbBtn("⚡ تصويت فائق", callback_data="vote_fast", style="primary")],
         [KbBtn("🖼 رشق أصوات بصور", callback_data="vote_images", style="success")],
@@ -3785,6 +3809,10 @@ async def cb_handler(c, cb):
         if db.count() == 0: return await cb.message.edit_text("❌", reply_markup=menu_vote())
         states[uid] = "vote_channel"; tmp[uid] = {"mode": "strong"}
         await cb.message.edit_text("🔥 **رشق تصويتات تناهيد**\n\n🗳 أرسل يوزر القناة:")
+    elif d == "strong_captcha":
+        if db.count() == 0: return await cb.message.edit_text("❌", reply_markup=menu_vote())
+        states[uid] = "vote_channel"; tmp[uid] = {"mode": "strong"}
+        await cb.message.edit_text("🛡 **رشق بكابتشا قوية**\n\n🗳 أرسل يوزر القناة:")
     elif d == "vote_scheduled":
         if db.count() == 0: return await cb.message.edit_text("❌", reply_markup=menu_vote())
         states[uid] = "vote_channel"; tmp[uid] = {"mode": "scheduled"}; await cb.message.edit_text("🗳⏰ أرسل يوزر القناة:")
@@ -4272,13 +4300,17 @@ async def msg_handler(c, m):
         await m.reply("⚡ **اختر نوع الرشق:**", reply_markup=mode_menu())
 
 
-# ═══════════════════════════════════════════════════════════
-# 🔥 رشق تصويتات تناهيد — محرك الكابتشا القوية (متعدد الخطوات)
-# ═══════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════
+# 🛡 محرك الكابتشا القوية (V13) — منسوخ من نسخة rakfast
+# ═══════════════════════════════════════════════════════════════
 AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 def v3_nd(s):
     return (s or "").translate(AR_DIGITS)
+
+# ═══════════════════════════════════════════════════════════════
+# 1) محرك الكابتشا القوية (يطبّق على التصويتات وكل شيء)
+# ═══════════════════════════════════════════════════════════════
 V3_OK_WORDS = ("✅", "تم التحقق", "تم الاشتراك", "تم الانضمام", "تم التصويت", "تم التصويت بنجاح",
                "بنجاح", "أهلاً", "اهلا وسهلا", "مرحبا", "نجاح", "شكراً", "شكرا", "تم بنجاح",
                "تم", "success", "verified", "confirmed")
@@ -4407,6 +4439,90 @@ def v3_is_cap_text(t):
 _V3_BAD_EXTRA = ("غير صحيح", "خطا", "خطأ", "غلط", "حاول مرة", "حاول مره", "مرة ثانية", "مره ثانية",
                  "انتهت المحاولات", "انتهت المحاوله", "wrong", "incorrect", "try again", "invalid")
 
+# ───────── كابتشا «أرسل رقم التحقق» (اضغط الزر → يطلع رقم → اكتبه) ─────────
+_AR_DIGITS_TBL = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+def _ar_digits(s):
+    try:
+        return str(s or "").translate(_AR_DIGITS_TBL)
+    except Exception:
+        return str(s or "")
+
+TEXT_CODE_HINT = ("ارسال رقم", "إرسال رقم", "ارسل رقم", "أرسل رقم", "ارسل الرقم", "أرسل الرقم",
+                  "ارسل هذا", "أرسل هذا", "ارسل الكود", "أرسل الكود", "ارسل كود", "أرسل كود",
+                  "رقم التحقق", "رمز التحقق", "كود التحقق", "التحقق التالي", "التحقق التالي",
+                  "رمز التاكيد", "رقم التاكيد", "للتأكيد", "لتأكيد",
+                  "send this", "send the code", "send code", "send number", "send the number",
+                  "enter this code", "verification code", "verify code", "enter code")
+
+def v3_extract_text_code(t):
+    """يستخرج رقم/كود التحقق المطلوب إرساله كنص (4-6 أرقام) من رسالة البوت، أو None"""
+    if not t:
+        return None
+    tt = _ar_digits(_plain(t))
+    low = tt.lower()
+    if not any(k in tt or k in low for k in TEXT_CODE_HINT):
+        return None
+    # رسالة نجاح ما تطلب إرسال كود
+    if any(w in tt for w in ("تم التحقق", "تم التفعيل", "بنجاح", "تم الاشتراك")) and \
+       not any(w in tt for w in ("ارسل", "أرسل", "ارسال", "إرسال", "ادخل", "أدخل", "اكتب")):
+        return None
+    for m in re.finditer(r"(?<!\d)(\d{4,6})(?!\d)", tt):
+        return m.group(1)
+    return None
+
+async def v3_textcode_finish(client, bot_username, prompt_msg, code, name=""):
+    """البوت طلب «يرجى ارسال رقم التحقق 990414» → نرسل الرقم كنص وننتظر الجواب.
+    يرجع (status, msg): ok / wrong / next / unknown"""
+    try:
+        for _rnd in range(3):
+            sent = None
+            try:
+                sent = await client.send_message(bot_username, str(code))
+            except FloodWait as _fw:
+                await asyncio.sleep(min(getattr(_fw, "value", 2), _sp(5)))
+                try:
+                    sent = await client.send_message(bot_username, str(code))
+                except Exception:
+                    return "unknown", None
+            except Exception:
+                return "unknown", None
+            base_id = max(int(getattr(sent, "id", 0) or 0), int(getattr(prompt_msg, "id", 0) or 0))
+            deadline = time.time() + max(4.0, CAP_WAIT_AFTER_CLICK)
+            step = 0.2
+            _next_code = None
+            while time.time() < deadline and not _next_code:
+                await asyncio.sleep(step)
+                step = min(step * 1.3, CAP_POLL_MAX)
+                try:
+                    got = await _recent_msgs(client, bot_username, 8)
+                    msgs = list(got) if isinstance(got, (list, tuple)) else ([got] if got else [])
+                except Exception:
+                    msgs = []
+                for m in msgs:
+                    if not m: continue
+                    if int(getattr(m, "id", 0) or 0) <= base_id: continue
+                    t = _plain(m.text or m.caption or "")
+                    if not t: continue
+                    tl = t.lower()
+                    if any(w in t for w in V3_BAD_WORDS) or any(w in t or w in tl for w in _V3_BAD_EXTRA):
+                        return "wrong_code", m
+                    nc = v3_extract_text_code(t)
+                    if nc and nc != str(code):
+                        _next_code = nc; prompt_msg = m; break   # طلب كود ثاني
+                    st = v3_eval_msg(m)
+                    if st == "ok":
+                        return "ok", m
+                    if st == "next" and getattr(m, "reply_markup", None):
+                        return "next", m
+            if _next_code:
+                code = _next_code
+                continue
+            return "unknown", None
+        return "unknown", None
+    except Exception:
+        return "unknown", None
+
 def v3_eval_msg(m):
     """يقيّم رسالة البوت بعد الضغط: wrong / next / ok / None"""
     t = _plain(getattr(m, "text", "") or getattr(m, "caption", "") or "")
@@ -4432,8 +4548,9 @@ async def v3_after_click(client, bot_username, cur):
         cur_txt = _plain(cur.text or cur.caption)
         old_mk = bool(getattr(cur, "reply_markup", None))
         deadline = time.time() + CAP_WAIT_AFTER_CLICK
-        step = 0.15
+        step = 0.25
         miss = 0
+        _code_done = set()   # رسائل «ارسل رقم التحقق» اللي تمت معالجتها
         while True:
             await asyncio.sleep(step)
             step = min(step * 1.25, CAP_POLL_MAX)
@@ -4446,7 +4563,16 @@ async def v3_after_click(client, bot_username, cur):
             # 1) رسالة جديدة بعد رسالة الكابتشا
             for m in msgs:
                 if not m: continue
-                if int(getattr(m, "id", 0) or 0) > cur_id:
+                _mid = int(getattr(m, "id", 0) or 0)
+                if _mid > cur_id:
+                    # 1-أ) البوت طلب «أرسل رقم التحقق 990414» → نكتبه ونبعثه
+                    _cd = v3_extract_text_code(m.text or m.caption or "")
+                    if _cd and _mid not in _code_done:
+                        _code_done.add(_mid)
+                        st_c, nm_c = await v3_textcode_finish(client, bot_username, m, _cd)
+                        if st_c in ("ok", "wrong_code", "next"):
+                            return st_c, nm_c
+                        continue
                     st = v3_eval_msg(m)
                     if st:
                         return st, m
@@ -4468,6 +4594,12 @@ async def v3_after_click(client, bot_username, cur):
                 miss = 0
                 nt = _plain(fresh.text or fresh.caption)
                 if nt and nt != cur_txt:
+                    _cd2 = v3_extract_text_code(fresh.text or fresh.caption or "")
+                    if _cd2 and cur_id not in _code_done:
+                        _code_done.add(cur_id)
+                        st_c2, nm_c2 = await v3_textcode_finish(client, bot_username, fresh, _cd2)
+                        if st_c2 in ("ok", "wrong_code", "next"):
+                            return st_c2, nm_c2
                     st = v3_eval_msg(fresh)
                     if st:
                         return st, fresh
@@ -4488,7 +4620,7 @@ async def v3_solve_strong(client, bot_username, name="", since=None, msg=None, m
         cur = msg
         if cur is None:
             deadline = time.time() + max(3.0, MSG_TIMEOUT)
-            step = 0.15
+            step = 0.25
             while time.time() < deadline:
                 try:
                     got = await _recent_msgs(client, bot_username, 8)
@@ -4502,12 +4634,13 @@ async def v3_solve_strong(client, bot_username, name="", since=None, msg=None, m
                         cur = m; break
                 if cur: break
                 await asyncio.sleep(step)
-                step = min(step * 1.6, 0.35)
+                step = min(step * 1.6, 0.6)
             if cur is None:
                 return True, f"✅ {name} - بدون كابتشا"
 
         tried = set()
         unknowns = 0
+        _wrong_code = 0
         for rnd in range(max_rounds):
             text = (cur.text or cur.caption or "").strip()
             markup = getattr(cur, "reply_markup", None)
@@ -4550,12 +4683,39 @@ async def v3_solve_strong(client, bot_username, name="", since=None, msg=None, m
                 return True, f"✅ {name} - تحقق ({(btn.text or '').strip()[:18]})"
             if st == "next" and nm is not None:
                 cur = nm; tried.clear(); unknowns = 0; continue
+            if st == "wrong_code":
+                # الرقم اللي بعثناه غلط → نعيد نفس الزر (يجيب كود جديد) لجولتين
+                _wrong_code += 1
+                if _wrong_code <= 2:
+                    await asyncio.sleep(_sp(0.4))
+                    tried.discard(idx)
+                    continue
+                return False, f"❌ {name} - رقم التحقق غلط"
             if st == "wrong":
                 unknowns = 0
                 if nm is not None and getattr(nm, "reply_markup", None) and getattr(nm, "id", None) != getattr(cur, "id", None):
                     cur = nm; tried.clear()
                 continue
             # unknown — البوت ما رد
+            # V13: مهلة قصيرة إضافية قبل ما نضغط زر ثاني (منع ضغط/تصويت مزدوج)
+            await asyncio.sleep(_sp(0.8))
+            st2, nm2 = await v3_after_click(client, bot_username, cur)
+            if st2 == "ok":
+                return True, f"✅ {name} - تحقق"
+            if st2 == "next" and nm2 is not None:
+                cur = nm2; tried.clear(); unknowns = 0; continue
+            if st2 == "wrong_code":
+                _wrong_code += 1
+                if _wrong_code <= 2:
+                    await asyncio.sleep(_sp(0.4))
+                    tried.discard(idx)
+                    continue
+                return False, f"❌ {name} - رقم التحقق غلط"
+            if st2 == "wrong":
+                unknowns = 0
+                if nm2 is not None and getattr(nm2, "reply_markup", None) and getattr(nm2, "id", None) != getattr(cur, "id", None):
+                    cur = nm2; tried.clear()
+                continue
             unknowns += 1
             if unknowns >= 2:
                 return False, f"❌ {name} - البوت ما رد على الكابتشا"
@@ -4578,16 +4738,19 @@ async def v3_vote_one(client, channel, vote_link, name=""):
         start_param = param.replace("start=", "").strip()
         send_time = time.time()
         await client.send_message(bot_username, f"/start {start_param}")
-        await wait_reply(client, bot_username, send_time)
+        first = await wait_reply(client, bot_username, send_time)
         joined = await am.auto_join_from_bot(client, bot_username, name)
         if joined:
+            # V13: بعد الانضمام نضغط زر التحقق فقط — ممنوع إعادة /start (كان يسبب تصويت مزدوج)
+            await am.v13_verify_click(client, bot_username)
+            await asyncio.sleep(_sp(0.5))
+        if first is None and joined:
             t2 = time.time()
             try:
                 await client.send_message(bot_username, f"/start {start_param}")
             except Exception:
                 pass
             await wait_reply(client, bot_username, t2)
-            send_time = min(send_time, t2)
         target = None
         deadline = time.time() + 6
         while time.time() < deadline and target is None:
@@ -4603,10 +4766,15 @@ async def v3_vote_one(client, channel, vote_link, name=""):
             if target is None:
                 await asyncio.sleep(_sp(0.2))
         if target is None:
-            return True, f"✅ {name} - بدون كابتشا"
+            if first is not None:
+                return True, f"✅ {name} - بدون كابتشا"
+            return False, f"❌ {name} - البوت ما رد"
         return await v3_solve_strong(client, bot_username, name, msg=target)
     except Exception as e:
         return False, f"❌ {name} - {type(e).__name__}"
+
+# ═══════════════════════════════════════════════════════════════
+# 3) القناة المخصوصة + المشاهدات + التفاعلات
 
 # ═══════════════════════════════════════════════════════════════
 
