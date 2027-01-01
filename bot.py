@@ -142,9 +142,9 @@ TURBO_PAUSE = 0.05     # بين دفعات الرشق الفائق
 POLL_STEP = 0.12       # خطوة الانتظار الذكي
 MSG_TIMEOUT = 4.5      # أقصى انتظار لرد البوت (V9: رُفعت من 2.5)
 try:
-    CAPTCHA_WAIT = int(os.environ.get("CAPTCHA_TIMEOUT") or 0) or 300
+    CAPTCHA_WAIT = int(os.environ.get("CAPTCHA_TIMEOUT") or 0) or 120
 except Exception:
-    CAPTCHA_WAIT = 300
+    CAPTCHA_WAIT = 120
 _OWNER_CAP_FUT = {}    # كابتشا مشتركة بين كل الحسابات: مفتاح → Future
 
 # ═══ V9: استقرار الاتصال ومنع الفلود (429 / Transport flood) ═══
@@ -960,6 +960,21 @@ def _plain(t):
     except Exception:
         return ""
 
+def _u16_idx(s, u16):
+    """يحوّل إزاحة UTF-16 (اللي يستعملها تلجرام) إلى فهرس بايثون عادي.
+    بدونه أي إيموجي قبل الهدف (🤖 وغيرها) يخرب القص ويطلع alt غلط."""
+    try:
+        if not s or u16 <= 0:
+            return 0
+        units = 0
+        for i, ch in enumerate(s):
+            if units >= u16:
+                return i
+            units += 2 if ord(ch) > 0xFFFF else 1
+        return len(s)
+    except Exception:
+        return 0
+
 def msg_custom_emojis(msg):
     """يرجّع [(doc_id, alt_char, offset)] لكل إيموجي مميز داخل نص الرسالة"""
     out = []
@@ -972,10 +987,12 @@ def msg_custom_emojis(msg):
         alt = ""
         off = 0
         try:
-            off = int(getattr(ent, "offset", 0) or 0)
-            ln = int(getattr(ent, "length", 1) or 1)
+            _off_u16 = int(getattr(ent, "offset", 0) or 0)
+            _ln_u16 = int(getattr(ent, "length", 1) or 1)
+            off = _u16_idx(txt, _off_u16)
+            _end = _u16_idx(txt, _off_u16 + _ln_u16)
             if 0 <= off < len(txt):
-                alt = txt[off:off + ln]
+                alt = txt[off:_end if _end > off else off + 1]
         except Exception:
             pass
         out.append((int(cid), alt, off))
@@ -1144,21 +1161,35 @@ def cap_pick(infos, tgt):
             if _cb_has_doc(cbs, doc):
                 return i, "doc-data"
     # 2) الحرف البديل المطابق بعد التطبيع (لازم يطابق زر واحد فقط)
+    def _alt_hits(want):
+        if not want:
+            return []
+        hits = []
+        for i, (docs, t, cbs) in enumerate(infos):
+            bt = normalize_emoji(t)
+            if want == bt or want in bt:
+                hits.append(i)
+            elif any(normalize_emoji(e) == want for e in extract_all_emojis(t)):
+                hits.append(i)
+        return sorted(set(hits))
+
     if alt:
         want = normalize_emoji(alt)
-        if want:
-            hits = []
-            for i, (docs, t, cbs) in enumerate(infos):
-                bt = normalize_emoji(t)
-                if want == bt or want in bt:
-                    hits.append(i)
-                elif any(normalize_emoji(e) == want for e in extract_all_emojis(t)):
-                    hits.append(i)
-            hits = sorted(set(hits))
-            if len(hits) == 1:
-                return hits[0], "alt"
-            if len(hits) > 1:
-                return None, ""   # غامض — ما نخمّن
+        hits = _alt_hits(want)
+        if len(hits) == 1:
+            return hits[0], "alt"
+        if len(hits) > 1:
+            return None, ""   # غامض — ما نخمّن
+    # 2-ب) لو alt مال الكيان ما طابق شي زر → جرّب الرمز المستخرج من نص الرسالة
+    try:
+        raw = tgt.get("raw") or ""
+        alt2 = extract_target_emoji(raw) or extract_emoji_from_captcha(raw)
+        if alt2 and normalize_emoji(alt2) != normalize_emoji(alt or ""):
+            hits2 = _alt_hits(normalize_emoji(alt2))
+            if len(hits2) == 1:
+                return hits2[0], "alt-text"
+    except Exception:
+        pass
     # 3) تشابه اسم الإيموجي — لازم أعلى واحد بفارق واضح
     if alt:
         ranked = _rank_buttons(infos, alt, doc)
@@ -1315,13 +1346,37 @@ async def send_captcha_to_owner(bot_client, buttons_data, caption="",
 
         # تنزيل الصورة مرة واحدة (لو احتجناها) ثم إرسالها لكل المالكين
         local_file = None
+        emoji_file = None
+        emoji_doc = None
+        try:
+            if target_msg is not None:
+                emoji_doc = cap_target(target_msg).get("doc")
+        except Exception:
+            emoji_doc = None
+        try:
+            os.makedirs(TEMP, exist_ok=True)
+        except Exception:
+            pass
         if user_client and target_msg and getattr(target_msg, "photo", None):
             try:
                 temp_path = f"{TEMP}/cap_{int(time.time())}_{abs(hash(caption)) % 10000}.jpg"
                 local_file = await user_client.download_media(target_msg, file_name=temp_path)
             except Exception as e:
-                print(f"[{caption}] ⚠️ تنزيل الصورة فشل: {e}")
+                print(f"[{caption}] ⚠️ تنزيل الصورة فشل: {type(e).__name__}: {e}")
                 local_file = None
+        # كابتشا الإيموجي المميز: ننزّل الرمز نفسه ونرسله للمالك (بدونه ما يعرف شنو المطلوب)
+        if user_client and emoji_doc and not local_file:
+            try:
+                _stks = await user_client.get_custom_emoji_stickers([int(emoji_doc)])
+                _stk = _stks[0] if isinstance(_stks, (list, tuple)) else _stks
+                _ext = "tgs" if getattr(_stk, "is_animated", False) else (
+                    "webm" if getattr(_stk, "is_video", False) else "webp")
+                emoji_file = await user_client.download_media(
+                    _stk, file_name=f"{TEMP}/capemj_{emoji_doc}.{_ext}"
+                )
+            except Exception as e:
+                print(f"[{caption}] ⚠️ تنزيل الإيموجي فشل: {type(e).__name__}: {e}")
+                emoji_file = None
 
         sent = []  # [(owner_id, msg)]
         for oid in OWNER_IDS:
@@ -1352,12 +1407,34 @@ async def send_captcha_to_owner(bot_client, buttons_data, caption="",
                 except Exception as e:
                     print(f"[{caption}] ⚠️ رفع الصورة لـ {oid} فشل: {e}")
                     msg = None
+            # محاولة 2-ب: رمز الإيموجي المميز (كابتشا «اضغط على الرمز»)
+            if not msg and emoji_file:
+                try:
+                    if str(emoji_file).lower().endswith((".webp", ".jpg", ".jpeg", ".png")):
+                        msg = await bot_client.send_photo(
+                            chat_id=oid,
+                            photo=emoji_file,
+                            caption=text,
+                            reply_markup=markup
+                        )
+                    else:
+                        msg = await bot_client.send_document(
+                            chat_id=oid,
+                            document=emoji_file,
+                            caption=text,
+                            reply_markup=markup
+                        )
+                    print(f"[{caption}] ✅ إيموجي أُرسل لـ {oid}")
+                except Exception as e:
+                    print(f"[{caption}] ⚠️ إرسال الإيموجي لـ {oid} فشل: {type(e).__name__}: {e}")
+                    msg = None
             # محاولة 3: نص فقط
             if not msg:
                 try:
+                    _warn = "\n\n⚠️ (تعذر جلب الصورة)" if (target_msg is not None and (getattr(target_msg, "photo", None) or emoji_doc)) else ""
                     msg = await bot_client.send_message(
                         chat_id=oid,
-                        text=text + "\n\n⚠️ (تعذر جلب الصورة)",
+                        text=text + _warn,
                         reply_markup=markup
                     )
                 except Exception as e:
@@ -1373,6 +1450,9 @@ async def send_captcha_to_owner(bot_client, buttons_data, caption="",
 
         if local_file:
             try: os.remove(local_file)
+            except: pass
+        if emoji_file:
+            try: os.remove(emoji_file)
             except: pass
 
         if not sent:
